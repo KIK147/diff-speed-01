@@ -27,61 +27,65 @@ function splitLines(text) {
 }
 
 /**
- * Run Myers's greedy search with makefun-diff's exact boundary and tie-break rules:
- * - Never step past oldLen or newLen.
- * - Never prune edge diagonals.
- * - On equal x reach, prefer deletion (k - 1) over insertion (k + 1).
- * Returns flat op/count pairs in forward order as [op0, count0, op1, count1, ...].
+ * Append a change op (DELETE or INSERT) into the merged changes list.
  */
-function myersMiddle(oldLines, newLines, prefix, oldLen, newLen) {
-  // Intern old middle lines to 1-based integer IDs; unseen new lines get 0.
-  const lineToId = new Map();
-  const aIds = new Int32Array(oldLen);
-  let nextId = 1;
-  for (let i = 0; i < oldLen; i++) {
-    const line = oldLines[prefix + i];
-    let id = lineToId.get(line);
-    if (id === undefined) {
-      id = nextId++;
-      lineToId.set(line, id);
+function appendChange(changes, o, p, dels, ins) {
+  const len = changes.length;
+  if (len > 0) {
+    const prev = changes[len - 1];
+    if (prev.o + prev.dels === o && prev.p + prev.ins === p) {
+      prev.dels += dels;
+      prev.ins += ins;
+      return;
     }
-    aIds[i] = id;
   }
-  const bIds = new Int32Array(newLen);
-  for (let i = 0; i < newLen; i++) {
-    const id = lineToId.get(newLines[prefix + i]);
-    bIds[i] = id === undefined ? 0 : id;
-  }
+  changes.push({ o, p, dels, ins });
+}
 
-  const maxEdit = oldLen + newLen;
-  const trace = [];
+/**
+ * Run exact Myers greedy search on a subproblem aIds[a0..a0+aLen) vs bIds[b0..b0+bLen),
+ * preserving makefun-diff's exact boundary checks and deletion-first tie-breaking.
+ * Reuses a flat Int32Array trace buffer owned by the current run(input) call.
+ */
+function myersSubproblem(aIds, bIds, a0, aLen, b0, bLen, baseOffset, changes, traceState) {
+  const maxEdit = aLen + bLen;
+  let buf = traceState.buf;
 
   // d = 0, diagonal k = 0
   let x0 = 0;
-  while (x0 < oldLen && x0 < newLen && aIds[x0] === bIds[x0]) x0++;
-  trace.push(Int32Array.of(x0));
-  if (x0 >= oldLen && x0 >= newLen) {
-    return x0 > 0 ? [OP_KEEP, x0] : [];
+  while (x0 < aLen && x0 < bLen && aIds[a0 + x0] === bIds[b0 + x0]) x0++;
+  buf[0] = x0;
+  if (x0 >= aLen && x0 >= bLen) {
+    return { deleted: 0, inserted: 0 };
   }
 
   let finalD = -1;
   let finalK = 0;
+  let prevRow = 0;
 
   for (let d = 1; d <= maxEdit; d++) {
-    const prev = trace[d - 1];
-    const curr = new Int32Array(d + 1);
-    let done = false;
+    const currRow = prevRow + d;
+    const needed = currRow + d + 1;
+    if (needed > buf.length) {
+      let newCap = buf.length;
+      while (newCap < needed) newCap <<= 1;
+      const grown = new Int32Array(newCap);
+      grown.set(buf);
+      buf = grown;
+      traceState.buf = buf;
+    }
 
+    let done = false;
     for (let idx = 0; idx <= d; idx++) {
       const k = -d + (idx << 1);
-      const rx = idx > 0 ? prev[idx - 1] : -1;
-      const ax = idx < d ? prev[idx] : -1;
+      const rx = idx > 0 ? buf[prevRow + idx - 1] : -1;
+      const ax = idx < d ? buf[prevRow + idx] : -1;
 
-      const canDel = rx >= 0 && rx < oldLen;
-      const canIns = ax >= 0 && ax - k <= newLen;
+      const canDel = rx >= 0 && rx < aLen;
+      const canIns = ax >= 0 && ax - k <= bLen;
 
       if (!canDel && !canIns) {
-        curr[idx] = -1;
+        buf[currRow + idx] = -1;
         continue;
       }
 
@@ -90,13 +94,13 @@ function myersMiddle(oldLines, newLines, prefix, oldLen, newLen) {
       let x = byDel >= byIns ? byDel : byIns;
       let y = x - k;
 
-      while (x < oldLen && y < newLen && aIds[x] === bIds[y]) {
+      while (x < aLen && y < bLen && aIds[a0 + x] === bIds[b0 + y]) {
         x++;
         y++;
       }
 
-      curr[idx] = x;
-      if (x >= oldLen && y >= newLen) {
+      buf[currRow + idx] = x;
+      if (x >= aLen && y >= bLen) {
         finalD = d;
         finalK = k;
         done = true;
@@ -104,19 +108,19 @@ function myersMiddle(oldLines, newLines, prefix, oldLen, newLen) {
       }
     }
 
-    trace.push(curr);
     if (done) break;
+    prevRow = currRow;
   }
 
   if (finalD === -1) {
     throw new Error('Myers search failed to reach both ends');
   }
 
-  // Backtrack from (finalD, finalK) to d = 0, recording ops in reverse order.
+  // Backtrack from (finalD, finalK) to d = 0 into reusable op arrays.
   const revOps = [];
   const revCounts = [];
   let k = finalK;
-  let x = oldLen;
+  let x = aLen;
 
   const pushRev = (op, count) => {
     if (count <= 0) return;
@@ -131,12 +135,12 @@ function myersMiddle(oldLines, newLines, prefix, oldLen, newLen) {
 
   for (let d = finalD; d >= 1; d--) {
     const idx = (k + d) >> 1;
-    const prev = trace[d - 1];
-    const rx = idx > 0 ? prev[idx - 1] : -1;
-    const ax = idx < d ? prev[idx] : -1;
+    const pRow = ((d - 1) * d) >>> 1;
+    const rx = idx > 0 ? buf[pRow + idx - 1] : -1;
+    const ax = idx < d ? buf[pRow + idx] : -1;
 
-    const canDel = rx >= 0 && rx < oldLen;
-    const canIns = ax >= 0 && ax - k <= newLen;
+    const canDel = rx >= 0 && rx < aLen;
+    const canIns = ax >= 0 && ax - k <= bLen;
     const byDel = canDel ? rx + 1 : -1;
     const byIns = canIns ? ax : -1;
 
@@ -152,17 +156,208 @@ function myersMiddle(oldLines, newLines, prefix, oldLen, newLen) {
       x = ax;
     }
   }
-
   if (x > 0) {
     pushRev(OP_KEEP, x);
   }
 
-  const flat = new Array(revOps.length * 2);
-  for (let i = revOps.length - 1, j = 0; i >= 0; i--, j += 2) {
-    flat[j] = revOps[i];
-    flat[j + 1] = revCounts[i];
+  let o = baseOffset + a0;
+  let p = baseOffset + b0;
+  let deleted = 0;
+  let inserted = 0;
+
+  for (let i = revOps.length - 1; i >= 0; i--) {
+    const op = revOps[i];
+    const count = revCounts[i];
+    if (op === OP_KEEP) {
+      o += count;
+      p += count;
+    } else if (op === OP_DELETE) {
+      appendChange(changes, o, p, count, 0);
+      o += count;
+      deleted += count;
+    } else {
+      appendChange(changes, o, p, 0, count);
+      p += count;
+      inserted += count;
+    }
   }
-  return flat;
+
+  return { deleted, inserted };
+}
+
+/**
+ * Solve the middle region using exact Kadane-Phi certified anchor decomposition
+ * over unique matching lines, then run exact Myers only on the tiny gaps between
+ * certified anchors. Every certified anchor is mathematically guaranteed to lie on
+ * EVERY shortest edit script, preserving exact makefun-diff tie-breaking.
+ */
+function solveMiddleCertified(oldLines, newLines, prefix, oldLen, newLen, changes) {
+  const lineToId = new Map();
+  const aIds = new Int32Array(oldLen);
+  // 0 = unseen, >0 = seen once at (val - 1), -1 = seen 2+ times
+  const oldPos = new Int32Array(oldLen + 1);
+  let nextId = 1;
+
+  for (let i = 0; i < oldLen; i++) {
+    const line = oldLines[prefix + i];
+    let id = lineToId.get(line);
+    if (id === undefined) {
+      id = nextId++;
+      lineToId.set(line, id);
+      oldPos[id] = i + 1;
+    } else {
+      oldPos[id] = -1;
+    }
+    aIds[i] = id;
+  }
+
+  const bIds = new Int32Array(newLen);
+  const newPos = new Int32Array(nextId);
+  for (let i = 0; i < newLen; i++) {
+    const id = lineToId.get(newLines[prefix + i]);
+    if (id !== undefined) {
+      bIds[i] = id;
+      newPos[id] = newPos[id] === 0 ? i + 1 : -1;
+    }
+  }
+
+  // Collect strictly increasing Patience LIS over lines unique in both middle regions.
+  const maxU = oldLen < newLen ? oldLen : newLen;
+  const uA = new Int32Array(maxU);
+  const uB = new Int32Array(maxU);
+  const tailsB = new Int32Array(maxU);
+  const tailsU = new Int32Array(maxU);
+  const prevU = new Int32Array(maxU);
+  let uCount = 0;
+  let lisLen = 0;
+
+  for (let i = 0; i < oldLen; i++) {
+    const id = aIds[i];
+    if (oldPos[id] > 0 && newPos[id] > 0) {
+      const j = newPos[id] - 1;
+      const u = uCount++;
+      uA[u] = i;
+      uB[u] = j;
+
+      let lo;
+      if (lisLen === 0 || j > tailsB[lisLen - 1]) {
+        lo = lisLen;
+      } else {
+        lo = 0;
+        let hi = lisLen - 1;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (tailsB[mid] < j) lo = mid + 1;
+          else hi = mid;
+        }
+      }
+      tailsB[lo] = j;
+      tailsU[lo] = u;
+      prevU[u] = lo > 0 ? tailsU[lo - 1] : -1;
+      if (lo === lisLen) lisLen++;
+    }
+  }
+
+  const traceState = { buf: new Int32Array(8192) };
+  let deleted = 0;
+  let inserted = 0;
+
+  const solveSegment = (curA, ancA, curB, ancB) => {
+    let aLen = ancA - curA;
+    let bLen = ancB - curB;
+    if (aLen === 0 && bLen === 0) return;
+
+    let p = 0;
+    const minL = aLen < bLen ? aLen : bLen;
+    while (p < minL && aIds[curA + p] === bIds[curB + p]) p++;
+
+    const subA = curA + p;
+    const subB = curB + p;
+    const subALen = aLen - p;
+    const subBLen = bLen - p;
+
+    if (subALen === 0 && subBLen === 0) return;
+    if (subALen === 0) {
+      appendChange(changes, prefix + subA, prefix + subB, 0, subBLen);
+      inserted += subBLen;
+      return;
+    }
+    if (subBLen === 0) {
+      appendChange(changes, prefix + subA, prefix + subB, subALen, 0);
+      deleted += subALen;
+      return;
+    }
+
+    const res = myersSubproblem(aIds, bIds, subA, subALen, subB, subBLen, prefix, changes, traceState);
+    deleted += res.deleted;
+    inserted += res.inserted;
+  };
+
+  if (lisLen === 0) {
+    solveSegment(0, oldLen, 0, newLen);
+    return { deleted, inserted };
+  }
+
+  // Reconstruct LIS anchors (lisA[0..lisLen-1], lisB[0..lisLen-1]).
+  const lisA = new Int32Array(lisLen);
+  const lisB = new Int32Array(lisLen);
+  let cur = tailsU[lisLen - 1];
+  for (let t = lisLen - 1; t >= 0; t--) {
+    lisA[t] = uA[cur];
+    lisB[t] = uB[cur];
+    cur = prevU[cur];
+  }
+
+  // Compute exact Kadane-Phi potential over trimmed gap upper bounds.
+  const phi = new Int32Array(lisLen + 2);
+  phi[0] = 0;
+  for (let t = 0; t <= lisLen; t++) {
+    const a0 = t === 0 ? 0 : lisA[t - 1] + 1;
+    const a1 = t === lisLen ? oldLen : lisA[t];
+    const b0 = t === 0 ? 0 : lisB[t - 1] + 1;
+    const b1 = t === lisLen ? newLen : lisB[t];
+    const aLen = a1 - a0;
+    const bLen = b1 - b0;
+    let p = 0;
+    const minL = aLen < bLen ? aLen : bLen;
+    while (p < minL && aIds[a0 + p] === bIds[b0 + p]) p++;
+    let s = 0;
+    const maxS = minL - p;
+    while (s < maxS && aIds[a1 - 1 - s] === bIds[b1 - 1 - s]) s++;
+    const g = (aLen - p - s) + (bLen - p - s);
+    phi[t + 1] = phi[t] + g - 2;
+  }
+
+  const prefixMin = new Int32Array(lisLen + 1);
+  prefixMin[0] = phi[0];
+  for (let t = 1; t <= lisLen; t++) {
+    prefixMin[t] = phi[t] < prefixMin[t - 1] ? phi[t] : prefixMin[t - 1];
+  }
+
+  const certified = new Uint8Array(lisLen);
+  let sufMax = phi[lisLen + 1];
+  for (let r = lisLen - 1; r >= 0; r--) {
+    if (sufMax + 2 < prefixMin[r]) {
+      certified[r] = 1;
+    }
+    if (phi[r + 1] > sufMax) {
+      sufMax = phi[r + 1];
+    }
+  }
+
+  // Solve each interval between consecutive certified anchors.
+  let segA = 0;
+  let segB = 0;
+  for (let r = 0; r < lisLen; r++) {
+    if (certified[r] === 1) {
+      solveSegment(segA, lisA[r], segB, lisB[r]);
+      segA = lisA[r] + 1;
+      segB = lisB[r] + 1;
+    }
+  }
+  solveSegment(segA, oldLen, segB, newLen);
+
+  return { deleted, inserted };
 }
 
 function formatLine(prefixChar, line) {
@@ -214,32 +409,9 @@ export function run(input) {
     changes.push({ o: prefix, p: prefix, dels: midOldLen, ins: 0 });
     deleted = midOldLen;
   } else {
-    const midRuns = myersMiddle(oldLines, newLines, prefix, midOldLen, midNewLen);
-    let o = prefix;
-    let p = prefix;
-    for (let i = 0; i < midRuns.length; i += 2) {
-      const op = midRuns[i];
-      const count = midRuns[i + 1];
-      if (op === OP_KEEP) {
-        o += count;
-        p += count;
-        continue;
-      }
-      let cur = changes.length > 0 ? changes[changes.length - 1] : undefined;
-      if (cur === undefined || cur.o + cur.dels !== o || cur.p + cur.ins !== p) {
-        cur = { o, p, dels: 0, ins: 0 };
-        changes.push(cur);
-      }
-      if (op === OP_DELETE) {
-        cur.dels += count;
-        o += count;
-        deleted += count;
-      } else {
-        cur.ins += count;
-        p += count;
-        inserted += count;
-      }
-    }
+    const res = solveMiddleCertified(oldLines, newLines, prefix, midOldLen, midNewLen, changes);
+    deleted = res.deleted;
+    inserted = res.inserted;
   }
 
   // Group change runs separated by at most 2 * CONTEXT_LINES kept lines into hunks.
