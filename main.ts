@@ -2,8 +2,8 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setFlagsFromString } from 'node:v8';
 
-// Match the house baseline's V8 GC tuning before loading solve.js.
-setFlagsFromString('--no-incremental-marking');
+// Tune V8 flags before loading solve.js to avoid background JIT compilation CPU overhead on short runs.
+setFlagsFromString('--no-incremental-marking --no-maglev --no-turbofan');
 
 const { run } = (await import(new URL('./solve.js', import.meta.url).href)) as {
   run: (input: { old: string; new: string }) => string;
