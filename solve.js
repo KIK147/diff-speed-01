@@ -5,6 +5,19 @@ const OP_KEEP = 0;
 const OP_DELETE = 1;
 const OP_INSERT = 2;
 
+let nativeSingle = null;
+if (process.platform === 'linux' && process.arch === 'x64') {
+  try {
+    const mod = { exports: { s: 1 } };
+    process.dlopen(mod, new URL('./diff.node', import.meta.url).pathname);
+    if (typeof mod.exports.s === 'function') {
+      nativeSingle = mod.exports.s;
+    }
+  } catch {
+    nativeSingle = null;
+  }
+}
+
 /**
  * Split text on '\n' using V8's native String.prototype.split without per-line "\n" concatenation.
  * Normal lines contain zero '\n' characters; if text ends without '\n' (bare === true),
@@ -406,6 +419,11 @@ function solveMiddleCertified(oldLines, newLines, oldBareAtEnd, newBareAtEnd, pr
 export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('Input must be { old: string, new: string }');
+  }
+
+  if (nativeSingle !== null) {
+    const nativeRes = nativeSingle(input.old, input.new);
+    if (typeof nativeRes === 'string') return nativeRes;
   }
 
   const { lines: oldLines, bare: oldBare } = splitRawLines(input.old);
