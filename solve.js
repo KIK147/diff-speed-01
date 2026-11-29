@@ -5,7 +5,7 @@ const prev=process.env.__MF_S;
 process.env.__MF_S='1';
 try{
 const mod={exports:{}};
-process.dlopen(mod,new URL('./d.node',import.meta.url).pathname);
+process.dlopen(mod,__dirname+'/d.node');
 if(typeof mod.exports.s==='function')nativeSingle=mod.exports.s;
 }catch{}finally{
 if(prev===undefined)delete process.env.__MF_S;
@@ -142,7 +142,7 @@ sa=aa+lisL[r];sb=ab+lisL[r];
 if(ma>sa||mb>sb){const res=solveSeg(a,b,sa,ma,sb,mb,pf,ch,ts);dl+=res.d;ins+=res.i;}
 return{d:dl,i:ins};
 }
-export function run(input){
+function run(input){
 const ot=input.old,nt=input.new;
 if(nativeSingle!==null){const r=nativeSingle(ot,nt);if(typeof r==='string')return r;}
 const{lines:ol,bare:ob}=splitLines(ot),{lines:nl,bare:nb}=splitLines(nt);
@@ -187,3 +187,4 @@ while(at<oe){out.push(`=${ol[at]}`);if(at===oLast)out.push('%');at++;}
 out.push('');
 return out.join('\n');
 }
+module.exports={run};

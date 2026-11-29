@@ -40,19 +40,17 @@ return d;
 #define SYS_fstat 5
 #define SYS_mmap 9
 #define SYS_munmap 11
-#define SYS_ftruncate 77
-#define SYS_fchmod 91
 #define SYS_exit_group 231
 #define SYS_openat 257
 #define AT_FDCWD (-100)
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_CREAT 0100
+#define O_TRUNC 01000
 #define PROT_READ 1
 #define PROT_WRITE 2
 #define MAP_PRIVATE 0x02
 #define MAP_ANONYMOUS 0x20
-#define MAP_POPULATE 0x8000
 
 struct lstat{u64 a[3];u32 b[4];u64 c;i64 size,d[2];u64 t[6];i64 u[3];};
 
@@ -96,12 +94,12 @@ __asm__ volatile("cpuid":"=a"(a),"=b"(b),"=c"(c),"=d"(d):"a"(7),"c"(0));
 return(b&0x128U)==0x128U;
 }
 
-#define MAXL 49152
-#define CHGMAX 32768
+#define MAXL 45056
+#define CHGMAX 16384
 #define HTMAX 65536
 #define OCAP 262144
 #define OFLUSH (OCAP-16384)
-#define TCAP (128*1024)
+#define TCAP 65536
 #define CTX 3
 #define DUP 0xFFFFU
 #define DEAD_A 0xFFFFU
@@ -180,16 +178,9 @@ do{if(MM8(EQ8(L256(a+i),L256(b+i)))!=0xFFFFFFFFU)return 0;i+=32;}while(i+32<=l);
 return MM8(EQ8(L256(a+l-32),L256(b+l-32)))==0xFFFFFFFFU;
 }
 
-static inline HINL HOT void wild_copy(u8*d,const u8*s,u32 l){
-S256(d,L256(s));
-if(l>32){
-S256(d+32,L256(s+32));
-if(UL(l>64)){u32 o=64;do{S256(d+o,L256(s+o));o+=32;}while(o<l);}
-}
-}
 
 static inline u32 ht_sz(i32 n){
-u32 nd=(u32)n+((u32)n>>1)+16U,sz=256U;
+u32 nd=(u32)n+16U,sz=256U;
 while(sz<nd&&sz<HTMAX)sz<<=1;
 return sz;
 }
@@ -541,25 +532,27 @@ return 1;
 }
 
 static NOINL HOT int solve_diff(i32 n,i32 m,i32*onc,i32*otd,i32*oti){
-i32 pf=0,ml=n<m?n:m;while(pf<ml&&g_ai[pf]==g_bi[pf])pf++;
-i32 sf=0,ms=ml-pf;while(sf<ms&&g_ai[n-1-sf]==g_bi[m-1-sf])sf++;
+i32 pf=0,ml=n<m?n:m;
+while(pf+16<=ml&&MM8(_mm256_cmpeq_epi16(L256(g_ai+pf),L256(g_bi+pf)))==0xFFFFFFFFU)pf+=16;
+while(pf<ml&&g_ai[pf]==g_bi[pf])pf++;
+i32 sf=0,ms=ml-pf;
+while(sf+16<=ms&&MM8(_mm256_cmpeq_epi16(L256(g_ai+n-sf-16),L256(g_bi+m-sf-16)))==0xFFFFFFFFU)sf+=16;
+while(sf<ms&&g_ai[n-1-sf]==g_bi[m-1-sf])sf++;
 i32 ma=n-pf-sf,mb=m-pf-sf,nc=0,td=0,ti=0;
 if(!ma&&!mb){*onc=*otd=*oti=0;return 1;}
 if(!ma){if(!add_chg(&nc,pf,pf,0,mb))return 0;*onc=nc;*otd=0;*oti=mb;return 1;}
 if(!mb){if(!add_chg(&nc,pf,pf,ma,0))return 0;*onc=nc;*otd=ma;*oti=0;return 1;}
-u16*am=g_ai+pf;const u16*bm=g_bi+pf;const PosPair*pos=g_pl.pos;
+u16*am=g_ai+pf;const u16*bm=g_bi+pf;const u32*pos32=(const u32*)g_pl.pos;
 P2A*p2a=g_w.p2a;i32 rc=0,ll=0;
 for(i32 i=0;i<ma;){
-PosPair pp=pos[am[i]];
-if(!pp.np){am[i]=DEAD_A;i++;continue;}
-if(pp.op!=DUP&&pp.np!=DUP){
-i32 j=(i32)pp.np-1-pf;
+u32 p32=pos32[am[i]],npv=p32>>16;
+if(!npv){am[i]=DEAD_A;i++;continue;}
+if((p32&0xFFFFU)!=DUP&&npv!=DUP){
+i32 j=(i32)npv-1-pf;
 if(LK((u32)j<(u32)mb)){
-i32 l=1;
-while(i+l<ma&&j+l<mb){
-PosPair np=pos[am[i+l]];
-if(np.op!=DUP&&(i32)np.np==pf+j+l+1)l++;else break;
-}
+i32 l=1,lmax=ma-i<mb-j?ma-i:mb-j;
+u32 exp=((u32)(pf+i+2))|((u32)(pf+j+2)<<16);
+while(l<lmax&&pos32[am[i+l]]==exp){l++;exp+=0x00010001U;}
 i32 r=rc++;p2a[r].a=(u16)i;p2a[r].b=(u16)j;p2a[r].l=(u16)l;
 i32 lo;
 if(!ll||j>(i32)(p2a[ll-1].tail>>16))lo=ll;
@@ -652,54 +645,62 @@ hk[nh].hs=(u16)i;hk[nh++].he=(u16)(i+1);
 return nh;
 }
 
-static __attribute__((optimize("Os"))) NOINL int flush_fd(i64 fd,u8*buf,u32*pp,u64*tw){
+static __attribute__((optimize("Os"))) NOINL int flush_fd(i64 fd,u8*buf,u32*pp){
 u32 tot=*pp,off=0;
 while(off<tot){i64 w=sys3(SYS_write,fd,(i64)(buf+off),(i64)(tot-off));if(w<=0)return 0;off+=(u32)w;}
-*tw+=tot;*pp=0;return 1;
+*pp=0;return 1;
 }
 
-typedef struct{i64 fd;u64 tw;u32 pos;const u8*fend;}EmitCtx;
-
-static NOINL HOT int emit_jl(EmitCtx*cx,u8 ch,const u8*txt,const u32*off,i32 idx,i32 lb){
-u8*dst=g_w.obuf;u32 p=cx->pos,s=off[idx],l=off[idx+1]-s;
-if(UL(p+l+16>OCAP)){if(!flush_fd(cx->fd,dst,&p,&cx->tw)||l+16>OCAP)return 0;}
-dst[p++]=ch;
-if(LK(txt+s+l+64<=cx->fend))wild_copy(dst+p,txt+s,l);else memcpy(dst+p,txt+s,l);
-p+=l;
-if(UL(idx==lb)){dst[p++]='\\';dst[p++]='n';dst[p++]='%';dst[p++]='\\';dst[p++]='n';}
-cx->pos=p;return 1;
+static inline HINL HOT void wc96(u8*d,const u8*s,u32 l){
+S256(d,L256(s));
+if(l>32){
+S256(d+32,L256(s+32));
+if(l>64){
+S256(d+64,L256(s+64));
+if(UL(l>96)){u32 o=96;do{S256(d+o,L256(s+o));o+=32;}while(o<l);}
+}
+}
 }
 
-static NOINL int emit_case(i64 ofd,u64*tw,int cidx,int last_c,
+#define EMIT_L(ch,txt,off,idx,lb) do{ \
+u32 _s=(off)[idx],_l=(off)[(idx)+1]-_s; \
+if(UL(pos+_l+16>OCAP)){if(!flush_fd(ofd,dst,&pos)||_l+16>OCAP)return 0;} \
+dst[pos++]=(ch); \
+if(LK((txt)+_s+_l+96<=fend))wc96(dst+pos,(txt)+_s,_l);else memcpy(dst+pos,(txt)+_s,_l); \
+pos+=_l; \
+if(UL((idx)==(lb))){dst[pos++]='\\';dst[pos++]='n';dst[pos++]='%';dst[pos++]='\\';dst[pos++]='n';} \
+}while(0)
+
+static NOINL HOT int emit_case(i64 ofd,int cidx,int last_c,
 const u8*atxt,const u32*aoff,i32 n,int abare,
 const u8*btxt,const u32*boff,i32 m,int bbare,
 const u8*fend,i32 nc,i32 td,i32 ti){
-EmitCtx cx={ofd,*tw,0,fend};u8*dst=g_w.obuf;i32 nh=build_hunks(nc);HunkSpan*hk=g_pl.hunks;
-dst[cx.pos++]=cidx?',':'[';dst[cx.pos++]='"';
-cx.pos=emit_hdr(dst,cx.pos,n,m,nh,td,ti);
-dst[cx.pos++]='\\';dst[cx.pos++]='n';
+u8*dst=g_w.obuf;u32 pos=0;i32 nh=build_hunks(nc);HunkSpan*hk=g_pl.hunks;
+dst[pos++]=cidx?',':'[';dst[pos++]='"';
+pos=emit_hdr(dst,pos,n,m,nh,td,ti);
+dst[pos++]='\\';dst[pos++]='n';
 const i32 alb=abare?(n-1):-1,blb=bbare?(m-1):-1;
 for(i32 hi=0;hi<nh;hi++){
 i32 hs=hk[hi].hs,he=hk[hi].he;const Change*f=&g_chg[hs],*la=&g_chg[he-1];
 i32 os=f->o>CTX?(f->o-CTX):0,ns=f->p-(f->o-os);
 i32 rem=n-(la->o+la->dels),aft=rem<CTX?rem:CTX;
 i32 oe=la->o+la->dels+aft,ne=la->p+la->ins+aft;
-if(UL(cx.pos>=OFLUSH)&&!flush_fd(ofd,dst,&cx.pos,&cx.tw))return 0;
-cx.pos=emit_hunk_hdr(dst,cx.pos,os,oe-os,ns,ne-ns);
-dst[cx.pos++]='\\';dst[cx.pos++]='n';
+if(UL(pos>=OFLUSH)&&!flush_fd(ofd,dst,&pos))return 0;
+pos=emit_hunk_hdr(dst,pos,os,oe-os,ns,ne-ns);
+dst[pos++]='\\';dst[pos++]='n';
 i32 at=os;
 for(i32 ci=hs;ci<he;ci++){
 const Change*c=&g_chg[ci];
-while(at<c->o)if(!emit_jl(&cx,'=',atxt,aoff,at++,alb))return 0;
-for(i32 i=0;i<c->dels;i++)if(!emit_jl(&cx,'-',atxt,aoff,c->o+i,alb))return 0;
-for(i32 i=0;i<c->ins;i++)if(!emit_jl(&cx,'+',btxt,boff,c->p+i,blb))return 0;
+while(at<c->o){EMIT_L('=',atxt,aoff,at,alb);at++;}
+for(i32 i=0;i<c->dels;i++){EMIT_L('-',atxt,aoff,c->o+i,alb);}
+for(i32 i=0;i<c->ins;i++){EMIT_L('+',btxt,boff,c->p+i,blb);}
 at=c->o+c->dels;
 }
-while(at<oe)if(!emit_jl(&cx,'=',atxt,aoff,at++,alb))return 0;
+while(at<oe){EMIT_L('=',atxt,aoff,at,alb);at++;}
 }
-if(UL(cx.pos+4>OCAP)&&!flush_fd(ofd,dst,&cx.pos,&cx.tw))return 0;
-dst[cx.pos++]='"';if(last_c)dst[cx.pos++]=']';
-int ok=flush_fd(ofd,dst,&cx.pos,&cx.tw);*tw=cx.tw;return ok;
+if(UL(pos+4>OCAP)&&!flush_fd(ofd,dst,&pos))return 0;
+dst[pos++]='"';if(last_c)dst[pos++]=']';
+return flush_fd(ofd,dst,&pos);
 }
 
 static COLD int run_batch(void){
@@ -713,20 +714,18 @@ memcpy(op,odir,ol);memcpy(op+ol,"/answers.json",14);
 i64 fd=sys4(SYS_openat,AT_FDCWD,(i64)ip,O_RDONLY,0);if(fd<0)return 0;
 struct lstat st;if(sys2(SYS_fstat,fd,(i64)&st)<0||st.size<=0){sys1(SYS_close,fd);return 0;}
 size_t fsz=(size_t)st.size;
-i64 map=sys6(SYS_mmap,0,(i64)fsz,PROT_READ,MAP_PRIVATE|MAP_POPULATE,fd,0);
+i64 map=sys6(SYS_mmap,0,(i64)fsz,PROT_READ,MAP_PRIVATE,fd,0);
 sys1(SYS_close,fd);
 if(map<0&&map>-4096)return 0;
-i64 ofd=sys4(SYS_openat,AT_FDCWD,(i64)op,O_WRONLY|O_CREAT,0644);
+i64 ofd=sys4(SYS_openat,AT_FDCWD,(i64)op,O_WRONLY|O_CREAT|O_TRUNC,0644);
 if(ofd<0){sys2(SYS_munmap,map,(i64)fsz);return 0;}
-sys2(SYS_fchmod,ofd,0644);
-u64 tw=0;
 const u8*base=(const u8*)map,*end=base+fsz,*p=skip_ws(base,end);
 if(p>=end||*p!='[')goto fail;
 p=skip_ws(p+1,end);
 if(p<end&&*p==']'){
 u8 eb[2]={'[',']'};u32 ep=2;
-if(!flush_fd(ofd,eb,&ep,&tw))goto fail;
-sys2(SYS_ftruncate,ofd,(i64)tw);sys1(SYS_close,ofd);return 1;
+if(!flush_fd(ofd,eb,&ep))goto fail;
+sys1(SYS_close,ofd);return 1;
 }
 int cidx=0;
 while(p<end){
@@ -775,10 +774,10 @@ else if(p<end&&*p==']')last_c=1;
 else goto fail;
 i32 nc=0,td=0,ti=0;
 if(!solve_diff(n,m,&nc,&td,&ti))goto fail;
-if(!emit_case(ofd,&tw,cidx,last_c,ap,g_ao,n,ab,bp,g_bo,m,bb,end,nc,td,ti))goto fail;
+if(!emit_case(ofd,cidx,last_c,ap,g_ao,n,ab,bp,g_bo,m,bb,end,nc,td,ti))goto fail;
 cidx++;if(last_c)break;
 }
-sys2(SYS_ftruncate,ofd,(i64)tw);sys1(SYS_close,ofd);return 1;
+sys1(SYS_close,ofd);return 1;
 fail:
 sys1(SYS_close,ofd);sys2(SYS_munmap,map,(i64)fsz);return 0;
 }
