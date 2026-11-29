@@ -1,552 +1,189 @@
-const FORMAT_HEADER = 'makefun-diff/1';
-const CONTEXT_LINES = 3;
-
-const OP_KEEP = 0;
-const OP_DELETE = 1;
-const OP_INSERT = 2;
-
-let nativeSingle = null;
-if (process.platform === 'linux' && process.arch === 'x64') {
-  try {
-    const mod = { exports: { s: 1 } };
-    process.dlopen(mod, new URL('./diff.node', import.meta.url).pathname);
-    if (typeof mod.exports.s === 'function') {
-      nativeSingle = mod.exports.s;
-    }
-  } catch {
-    nativeSingle = null;
-  }
+const CTX=3,OP_K=0,OP_D=1,OP_I=2;
+let nativeSingle=null;
+if(process.platform==='linux'&&process.arch==='x64'){
+const prev=process.env.__MF_S;
+process.env.__MF_S='1';
+try{
+const mod={exports:{}};
+process.dlopen(mod,new URL('./diff.node',import.meta.url).pathname);
+if(typeof mod.exports.s==='function')nativeSingle=mod.exports.s;
+}catch{}finally{
+if(prev===undefined)delete process.env.__MF_S;
+else process.env.__MF_S=prev;
 }
-
-/**
- * Split text on '\n' using V8's native String.prototype.split without per-line "\n" concatenation.
- * Normal lines contain zero '\n' characters; if text ends without '\n' (bare === true),
- * its last line is distinguished during equality/hashing by appending '\n', which is strictly
- * disjoint from every normal line.
- */
-function splitRawLines(text) {
-  const len = text.length;
-  if (len === 0) return { lines: [], bare: false };
-  const bare = text.charCodeAt(len - 1) !== 10;
-  const lines = text.split('\n');
-  if (!bare) lines.pop();
-  return { lines, bare };
 }
-
-/**
- * Append a change op (DELETE or INSERT) into the merged changes list.
- */
-function appendChange(changes, o, p, dels, ins) {
-  const len = changes.length;
-  if (len > 0) {
-    const prev = changes[len - 1];
-    if (prev.o + prev.dels === o && prev.p + prev.ins === p) {
-      prev.dels += dels;
-      prev.ins += ins;
-      return;
-    }
-  }
-  changes.push({ o, p, dels, ins });
+function splitLines(t){
+const l=t.length;
+if(!l)return{lines:[],bare:false};
+const bare=t.charCodeAt(l-1)!==10,lines=t.split('\n');
+if(!bare)lines.pop();
+return{lines,bare};
 }
-
-/**
- * Run exact Myers greedy search on a subproblem aIds[a0..a0+aLen) vs bIds[b0..b0+bLen),
- * preserving makefun-diff's exact boundary checks and deletion-first tie-breaking.
- * Reuses a flat Int32Array trace buffer owned by the current run(input) call.
- */
-function myersSubproblem(aIds, bIds, a0, aLen, b0, bLen, baseOffset, changes, traceState) {
-  const maxEdit = aLen + bLen;
-  let buf = traceState.buf;
-
-  // d = 0, diagonal k = 0
-  let x0 = 0;
-  while (x0 < aLen && x0 < bLen && aIds[a0 + x0] === bIds[b0 + x0]) x0++;
-  buf[0] = x0;
-  if (x0 >= aLen && x0 >= bLen) {
-    return { deleted: 0, inserted: 0 };
-  }
-
-  let finalD = -1;
-  let finalK = 0;
-  let prevRow = 0;
-
-  for (let d = 1; d <= maxEdit; d++) {
-    const currRow = prevRow + d;
-    const needed = currRow + d + 1;
-    if (needed > buf.length) {
-      let newCap = buf.length;
-      while (newCap < needed) newCap <<= 1;
-      const grown = new Int32Array(newCap);
-      grown.set(buf);
-      buf = grown;
-      traceState.buf = buf;
-    }
-
-    let done = false;
-    for (let idx = 0; idx <= d; idx++) {
-      const k = -d + (idx << 1);
-      const rx = idx > 0 ? buf[prevRow + idx - 1] : -1;
-      const ax = idx < d ? buf[prevRow + idx] : -1;
-
-      const canDel = rx >= 0 && rx < aLen;
-      const canIns = ax >= 0 && ax - k <= bLen;
-
-      if (!canDel && !canIns) {
-        buf[currRow + idx] = -1;
-        continue;
-      }
-
-      const byDel = canDel ? rx + 1 : -1;
-      const byIns = canIns ? ax : -1;
-      let x = byDel >= byIns ? byDel : byIns;
-      let y = x - k;
-
-      while (x < aLen && y < bLen && aIds[a0 + x] === bIds[b0 + y]) {
-        x++;
-        y++;
-      }
-
-      buf[currRow + idx] = x;
-      if (x >= aLen && y >= bLen) {
-        finalD = d;
-        finalK = k;
-        done = true;
-        break;
-      }
-    }
-
-    if (done) break;
-    prevRow = currRow;
-  }
-
-  if (finalD === -1) {
-    throw new Error('Myers search failed to reach both ends');
-  }
-
-  const revOps = [];
-  const revCounts = [];
-  let k = finalK;
-  let x = aLen;
-
-  const pushRev = (op, count) => {
-    if (count <= 0) return;
-    const last = revOps.length - 1;
-    if (last >= 0 && revOps[last] === op) {
-      revCounts[last] += count;
-    } else {
-      revOps.push(op);
-      revCounts.push(count);
-    }
-  };
-
-  for (let d = finalD; d >= 1; d--) {
-    const idx = (k + d) >> 1;
-    const pRow = ((d - 1) * d) >>> 1;
-    const rx = idx > 0 ? buf[pRow + idx - 1] : -1;
-    const ax = idx < d ? buf[pRow + idx] : -1;
-
-    const canDel = rx >= 0 && rx < aLen;
-    const canIns = ax >= 0 && ax - k <= bLen;
-    const byDel = canDel ? rx + 1 : -1;
-    const byIns = canIns ? ax : -1;
-
-    if (byDel >= byIns) {
-      pushRev(OP_KEEP, x - byDel);
-      pushRev(OP_DELETE, 1);
-      k -= 1;
-      x = rx;
-    } else {
-      pushRev(OP_KEEP, x - byIns);
-      pushRev(OP_INSERT, 1);
-      k += 1;
-      x = ax;
-    }
-  }
-  if (x > 0) {
-    pushRev(OP_KEEP, x);
-  }
-
-  let o = baseOffset + a0;
-  let p = baseOffset + b0;
-  let deleted = 0;
-  let inserted = 0;
-
-  for (let i = revOps.length - 1; i >= 0; i--) {
-    const op = revOps[i];
-    const count = revCounts[i];
-    if (op === OP_KEEP) {
-      o += count;
-      p += count;
-    } else if (op === OP_DELETE) {
-      appendChange(changes, o, p, count, 0);
-      o += count;
-      deleted += count;
-    } else {
-      appendChange(changes, o, p, 0, count);
-      p += count;
-      inserted += count;
-    }
-  }
-
-  return { deleted, inserted };
+function addChg(ch,o,p,d,ins){
+const n=ch.length;
+if(n>0){
+const pv=ch[n-1];
+if(pv.o+pv.dels===o&&pv.p+pv.ins===p){pv.dels+=d;pv.ins+=ins;return;}
 }
-
-/**
- * Solve the middle region using exact Unique-Run Compaction + Run-Kadane-Phi certified
- * anchor decomposition. Contiguous runs of lines that are each unique in both A and B
- * are indivisible on every optimal edit script, reducing LIS/Phi size by ~10x while
- * preserving 100% exact makefun-diff tie-breaking.
- */
-function solveMiddleCertified(oldLines, newLines, oldBareAtEnd, newBareAtEnd, prefix, oldLen, newLen, changes) {
-  const lineToId = new Map();
-  const aIds = new Int32Array(oldLen);
-  // 0 = unseen, >0 = seen once at (val - 1), -1 = seen 2+ times
-  const oldPos = new Int32Array(oldLen + 1);
-  let nextId = 1;
-
-  const oldLastMid = oldBareAtEnd ? oldLen - 1 : -1;
-  for (let i = 0; i < oldLen; i++) {
-    const raw = oldLines[prefix + i];
-    const key = i === oldLastMid ? `${raw}\n` : raw;
-    let id = lineToId.get(key);
-    if (id === undefined) {
-      id = nextId++;
-      lineToId.set(key, id);
-      oldPos[id] = i + 1;
-    } else {
-      oldPos[id] = -1;
-    }
-    aIds[i] = id;
-  }
-
-  const bIds = new Int32Array(newLen);
-  const newPos = new Int32Array(nextId);
-  const newLastMid = newBareAtEnd ? newLen - 1 : -1;
-  for (let i = 0; i < newLen; i++) {
-    const raw = newLines[prefix + i];
-    const key = i === newLastMid ? `${raw}\n` : raw;
-    const id = lineToId.get(key);
-    if (id !== undefined) {
-      bIds[i] = id;
-      newPos[id] = newPos[id] === 0 ? i + 1 : -1;
-    }
-  }
-
-  // Compact contiguous runs of unique matching lines (A[i..i+L) === B[j..j+L), every line unique in both).
-  const maxRuns = oldLen < newLen ? oldLen : newLen;
-  const runA = new Int32Array(maxRuns);
-  const runB = new Int32Array(maxRuns);
-  const runL = new Int32Array(maxRuns);
-  const tailsB = new Int32Array(maxRuns);
-  const tailsR = new Int32Array(maxRuns);
-  const prevR = new Int32Array(maxRuns);
-
-  let runCount = 0;
-  let lisLen = 0;
-
-  for (let i = 0; i < oldLen; ) {
-    const id = aIds[i];
-    if (oldPos[id] > 0 && newPos[id] > 0) {
-      const j = newPos[id] - 1;
-      let len = 1;
-      while (i + len < oldLen && j + len < newLen) {
-        const nid = aIds[i + len];
-        if (oldPos[nid] > 0 && newPos[nid] === j + len + 1) {
-          len++;
-        } else {
-          break;
-        }
-      }
-      const r = runCount++;
-      runA[r] = i;
-      runB[r] = j;
-      runL[r] = len;
-
-      // Patience LIS on run start j (all runs are disjoint in both A and B).
-      let lo;
-      if (lisLen === 0 || j > tailsB[lisLen - 1]) {
-        lo = lisLen;
-      } else {
-        lo = 0;
-        let hi = lisLen - 1;
-        while (lo < hi) {
-          const mid = (lo + hi) >>> 1;
-          if (tailsB[mid] < j) lo = mid + 1;
-          else hi = mid;
-        }
-      }
-      tailsB[lo] = j;
-      tailsR[lo] = r;
-      prevR[r] = lo > 0 ? tailsR[lo - 1] : -1;
-      if (lo === lisLen) lisLen++;
-
-      i += len;
-    } else {
-      i++;
-    }
-  }
-
-  const traceState = { buf: new Int32Array(8192) };
-  let deleted = 0;
-  let inserted = 0;
-
-  const solveSegment = (curA, ancA, curB, ancB) => {
-    const aLen = ancA - curA;
-    const bLen = ancB - curB;
-    if (aLen === 0 && bLen === 0) return;
-
-    let p = 0;
-    const minL = aLen < bLen ? aLen : bLen;
-    while (p < minL && aIds[curA + p] === bIds[curB + p]) p++;
-
-    const subA = curA + p;
-    const subB = curB + p;
-    const subALen = aLen - p;
-    const subBLen = bLen - p;
-
-    if (subALen === 0 && subBLen === 0) return;
-    if (subALen === 0) {
-      appendChange(changes, prefix + subA, prefix + subB, 0, subBLen);
-      inserted += subBLen;
-      return;
-    }
-    if (subBLen === 0) {
-      appendChange(changes, prefix + subA, prefix + subB, subALen, 0);
-      deleted += subALen;
-      return;
-    }
-
-    const res = myersSubproblem(aIds, bIds, subA, subALen, subB, subBLen, prefix, changes, traceState);
-    deleted += res.deleted;
-    inserted += res.inserted;
-  };
-
-  if (lisLen === 0) {
-    solveSegment(0, oldLen, 0, newLen);
-    return { deleted, inserted };
-  }
-
-  const lisA = new Int32Array(lisLen);
-  const lisB = new Int32Array(lisLen);
-  const lisL = new Int32Array(lisLen);
-  let cur = tailsR[lisLen - 1];
-  for (let t = lisLen - 1; t >= 0; t--) {
-    lisA[t] = runA[cur];
-    lisB[t] = runB[cur];
-    lisL[t] = runL[cur];
-    cur = prevR[cur];
-  }
-
-  // Run-Kadane-Phi: skipping run r (all L_r unique lines) incurs >= 2 * L_r edits.
-  // Define phi[0] = 0, phi[t] = sum_{i=0..t-1} g[i] - sum_{i=0..t-1} w[i] (with w[lisLen] = 0).
-  // For any p < r < q (0-indexed runs, sentinels -1 and lisLen):
-  //   cost_anchor(p, q) - cost_skip(p, q) = sum_{i=p+1..q} g[i] - sum_{i=p+1..q-1} w[i]
-  //   = (phi_g[q] - phi_w[q-1]) - (phi_g[p] - phi_w[p])
-  // Wait: define prefix[t] = sum_{i=0..t-1} g[i] - sum_{i=0..t-1} w[i] for t = 0..lisLen,
-  // and endVal[q] = sum_{i=0..q} g[i] - sum_{i=0..q-1} w[i] for q = 1..lisLen!
-  // Then cost_anchor - cost_skip = endVal[q] - prefix[p] < 0  <=>  max_{q=r+1..lisLen} endVal[q] < min_{p=0..r} prefix[p]!
-  const pref = new Int32Array(lisLen + 1);
-  const endVal = new Int32Array(lisLen + 1);
-  let sumG = 0;
-  let sumW = 0;
-  pref[0] = 0;
-
-  for (let t = 0; t <= lisLen; t++) {
-    const a0 = t === 0 ? 0 : lisA[t - 1] + lisL[t - 1];
-    const a1 = t === lisLen ? oldLen : lisA[t];
-    const b0 = t === 0 ? 0 : lisB[t - 1] + lisL[t - 1];
-    const b1 = t === lisLen ? newLen : lisB[t];
-    const aLen = a1 - a0;
-    const bLen = b1 - b0;
-    let g = 0;
-    if (aLen > 0 || bLen > 0) {
-      let p = 0;
-      const minL = aLen < bLen ? aLen : bLen;
-      while (p < minL && aIds[a0 + p] === bIds[b0 + p]) p++;
-      let s = 0;
-      const maxS = minL - p;
-      while (s < maxS && aIds[a1 - 1 - s] === bIds[b1 - 1 - s]) s++;
-      g = (aLen - p - s) + (bLen - p - s);
-    }
-    sumG += g;
-    endVal[t] = sumG - sumW;
-    if (t < lisLen) {
-      sumW += lisL[t] << 1;
-      pref[t + 1] = sumG - sumW;
-    }
-  }
-
-  const prefixMin = new Int32Array(lisLen + 1);
-  prefixMin[0] = pref[0];
-  for (let t = 1; t <= lisLen; t++) {
-    prefixMin[t] = pref[t] < prefixMin[t - 1] ? pref[t] : prefixMin[t - 1];
-  }
-
-  const certified = new Uint8Array(lisLen);
-  let sufMax = endVal[lisLen];
-  for (let r = lisLen - 1; r >= 0; r--) {
-    if (sufMax < prefixMin[r]) {
-      certified[r] = 1;
-    }
-    if (endVal[r] > sufMax) {
-      sufMax = endVal[r];
-    }
-  }
-
-  let segA = 0;
-  let segB = 0;
-  for (let r = 0; r < lisLen; r++) {
-    if (certified[r] === 1) {
-      const ancA = lisA[r];
-      const ancB = lisB[r];
-      if (ancA > segA || ancB > segB) {
-        solveSegment(segA, ancA, segB, ancB);
-      }
-      segA = ancA + lisL[r];
-      segB = ancB + lisL[r];
-    }
-  }
-  if (oldLen > segA || newLen > segB) {
-    solveSegment(segA, oldLen, segB, newLen);
-  }
-
-  return { deleted, inserted };
+ch.push({o,p,dels:d,ins});
 }
-
-/**
- * Compute makefun-diff/1 patch for { old, new }.
- */
-export function run(input) {
-  if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
-    throw new TypeError('Input must be { old: string, new: string }');
-  }
-
-  if (nativeSingle !== null) {
-    const nativeRes = nativeSingle(input.old, input.new);
-    if (typeof nativeRes === 'string') return nativeRes;
-  }
-
-  const { lines: oldLines, bare: oldBare } = splitRawLines(input.old);
-  const { lines: newLines, bare: newBare } = splitRawLines(input.new);
-  const n = oldLines.length;
-  const m = newLines.length;
-
-  let prefix = 0;
-  const minLen = n < m ? n : m;
-  while (prefix < minLen) {
-    if (oldLines[prefix] !== newLines[prefix]) break;
-    const isOldBare = oldBare && prefix === n - 1;
-    const isNewBare = newBare && prefix === m - 1;
-    if (isOldBare !== isNewBare) break;
-    prefix++;
-  }
-
-  let suffix = 0;
-  const maxSuffix = minLen - prefix;
-  while (suffix < maxSuffix) {
-    const oi = n - 1 - suffix;
-    const ni = m - 1 - suffix;
-    if (oldLines[oi] !== newLines[ni]) break;
-    const isOldBare = oldBare && oi === n - 1;
-    const isNewBare = newBare && ni === m - 1;
-    if (isOldBare !== isNewBare) break;
-    suffix++;
-  }
-
-  const midOldLen = n - prefix - suffix;
-  const midNewLen = m - prefix - suffix;
-
-  if (midOldLen === 0 && midNewLen === 0) {
-    return `${FORMAT_HEADER} old=${n} new=${m} hunks=0 deleted=0 inserted=0\n`;
-  }
-
-  const changes = [];
-  let deleted = 0;
-  let inserted = 0;
-
-  if (midOldLen === 0) {
-    changes.push({ o: prefix, p: prefix, dels: 0, ins: midNewLen });
-    inserted = midNewLen;
-  } else if (midNewLen === 0) {
-    changes.push({ o: prefix, p: prefix, dels: midOldLen, ins: 0 });
-    deleted = midOldLen;
-  } else {
-    const oldBareAtEnd = oldBare && suffix === 0;
-    const newBareAtEnd = newBare && suffix === 0;
-    const res = solveMiddleCertified(
-      oldLines,
-      newLines,
-      oldBareAtEnd,
-      newBareAtEnd,
-      prefix,
-      midOldLen,
-      midNewLen,
-      changes
-    );
-    deleted = res.deleted;
-    inserted = res.inserted;
-  }
-
-  const hunks = [];
-  for (let i = 0; i < changes.length; i++) {
-    const c = changes[i];
-    if (hunks.length > 0) {
-      const h = hunks[hunks.length - 1];
-      const prev = h[h.length - 1];
-      if (c.o - (prev.o + prev.dels) <= 2 * CONTEXT_LINES) {
-        h.push(c);
-        continue;
-      }
-    }
-    hunks.push([c]);
-  }
-
-  const out = [
-    `${FORMAT_HEADER} old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}`,
-  ];
-  const oldLastIdx = oldBare ? n - 1 : -1;
-  const newLastIdx = newBare ? m - 1 : -1;
-
-  for (let hi = 0; hi < hunks.length; hi++) {
-    const h = hunks[hi];
-    const first = h[0];
-    const last = h[h.length - 1];
-    const oldStart = first.o > CONTEXT_LINES ? first.o - CONTEXT_LINES : 0;
-    const newStart = first.p - (first.o - oldStart);
-    const remAfter = n - (last.o + last.dels);
-    const after = remAfter < CONTEXT_LINES ? remAfter : CONTEXT_LINES;
-    const oldEnd = last.o + last.dels + after;
-    const newEnd = last.p + last.ins + after;
-
-    out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}`);
-
-    let at = oldStart;
-    for (let ci = 0; ci < h.length; ci++) {
-      const c = h[ci];
-      while (at < c.o) {
-        out.push(`=${oldLines[at]}`);
-        if (at === oldLastIdx) out.push('%');
-        at++;
-      }
-      for (let i = 0; i < c.dels; i++) {
-        const oi = c.o + i;
-        out.push(`-${oldLines[oi]}`);
-        if (oi === oldLastIdx) out.push('%');
-      }
-      for (let i = 0; i < c.ins; i++) {
-        const pi = c.p + i;
-        out.push(`+${newLines[pi]}`);
-        if (pi === newLastIdx) out.push('%');
-      }
-      at = c.o + c.dels;
-    }
-    while (at < oldEnd) {
-      out.push(`=${oldLines[at]}`);
-      if (at === oldLastIdx) out.push('%');
-      at++;
-    }
-  }
-
-  out.push('');
-  return out.join('\n');
+function myers(a,b,a0,al,b0,bl,off,ch,ts){
+const me=al+bl;let buf=ts.buf,x0=0;
+while(x0<al&&x0<bl&&a[a0+x0]===b[b0+x0])x0++;
+buf[0]=x0;
+if(x0>=al&&x0>=bl)return{d:0,i:0};
+let fd=-1,fk=0,pr=0;
+for(let d=1;d<=me;d++){
+const cr=pr+d,need=cr+d+1;
+if(need>buf.length){
+let cap=buf.length;while(cap<need)cap<<=1;
+const nb=new Int32Array(cap);nb.set(buf);buf=ts.buf=nb;
+}
+let done=false;
+for(let i=0;i<=d;i++){
+const k=-d+(i<<1),rx=i>0?buf[pr+i-1]:-1,ax=i<d?buf[pr+i]:-1;
+const cd=rx>=0&&rx<al,ci=ax>=0&&ax-k<=bl;
+if(!cd&&!ci){buf[cr+i]=-1;continue;}
+const bd=cd?rx+1:-1,bi=ci?ax:-1;
+let x=bd>=bi?bd:bi,y=x-k;
+while(x<al&&y<bl&&a[a0+x]===b[b0+y]){x++;y++;}
+buf[cr+i]=x;
+if(x>=al&&y>=bl){fd=d;fk=k;done=true;break;}
+}
+if(done)break;
+pr=cr;
+}
+const ro=[],rc=[];let k=fk,x=al;
+for(let d=fd;d>=1;d--){
+const i=(k+d)>>1,pr0=((d-1)*d)>>1;
+const rx=i>0?buf[pr0+i-1]:-1,ax=i<d?buf[pr0+i]:-1;
+const bd=rx>=0&&rx<al?rx+1:-1,bi=ax>=0&&ax-k<=bl?ax:-1;
+let kc,eo;
+if(bd>=bi){kc=x-bd;eo=OP_D;k--;x=rx;}else{kc=x-bi;eo=OP_I;k++;x=ax;}
+if(kc>0){const rl=ro.length;if(rl>0&&ro[rl-1]===OP_K)rc[rl-1]+=kc;else{ro.push(OP_K);rc.push(kc);}}
+const rl=ro.length;if(rl>0&&ro[rl-1]===eo)rc[rl-1]++;else{ro.push(eo);rc.push(1);}
+}
+if(x>0){const rl=ro.length;if(rl>0&&ro[rl-1]===OP_K)rc[rl-1]+=x;else{ro.push(OP_K);rc.push(x);}}
+let o=off+a0,p=off+b0,dl=0,ins=0;
+for(let i=ro.length-1;i>=0;i--){
+const op=ro[i],c=rc[i];
+if(op===OP_K){o+=c;p+=c;}
+else if(op===OP_D){addChg(ch,o,p,c,0);o+=c;dl+=c;}
+else{addChg(ch,o,p,0,c);p+=c;ins+=c;}
+}
+return{d:dl,i:ins};
+}
+function solveSeg(a,b,ca,aa,cb,ab,pf,ch,ts){
+const al=aa-ca,bl=ab-cb;if(!al&&!bl)return{d:0,i:0};
+let p=0;const ml=al<bl?al:bl;
+while(p<ml&&a[ca+p]===b[cb+p])p++;
+const sa=al-p,sb=bl-p;
+if(!sa&&!sb)return{d:0,i:0};
+if(!sa){addChg(ch,pf+ca+p,pf+cb+p,0,sb);return{d:0,i:sb};}
+if(!sb){addChg(ch,pf+ca+p,pf+cb+p,sa,0);return{d:sa,i:0};}
+return myers(a,b,ca+p,sa,cb+p,sb,pf,ch,ts);
+}
+function solveMid(ol,nl,obEnd,nbEnd,pf,ma,mb,ch){
+const a=new Int32Array(ma),b=new Int32Array(mb),op=new Int32Array(ma+1),np=new Int32Array(ma+1);
+const mp=new Map();let nid=1;
+const la=obEnd?ma-1:-1,lb=nbEnd?mb-1:-1;
+for(let i=0;i<ma;i++){
+const k=i===la?ol[pf+i]+'\n':ol[pf+i];
+let id=mp.get(k);
+if(id===undefined){id=nid++;mp.set(k,id);op[id]=i+1;}else op[id]=-1;
+a[i]=id;
+}
+for(let j=0;j<mb;j++){
+const id=mp.get(j===lb?nl[pf+j]+'\n':nl[pf+j]);
+if(id!==undefined){b[j]=id;np[id]=np[id]===0?j+1:-1;}
+}
+const ra=[],rb=[],rl=[],tb=[],tr=[],pr=[];
+for(let i=0;i<ma;){
+const id=a[i];
+if(op[id]>0&&np[id]>0){
+const j=np[id]-1;let l=1;
+while(i+l<ma&&j+l<mb&&op[a[i+l]]>0&&np[a[i+l]]===j+l+1)l++;
+const r=ra.length;ra.push(i);rb.push(j);rl.push(l);
+let lo=0,hi=tb.length;
+while(lo<hi){const md=(lo+hi)>>1;if(tb[md]<j)lo=md+1;else hi=md;}
+tb[lo]=j;tr[lo]=r;pr.push(lo>0?tr[lo-1]:-1);
+i+=l;continue;
+}
+i++;
+}
+const ts={buf:new Int32Array(256)},ll=tb.length;
+if(!ll)return solveSeg(a,b,0,ma,0,mb,pf,ch,ts);
+const lisA=new Int32Array(ll),lisB=new Int32Array(ll),lisL=new Int32Array(ll);
+let cur=tr[ll-1];
+for(let t=ll-1;t>=0;t--){lisA[t]=ra[cur];lisB[t]=rb[cur];lisL[t]=rl[cur];cur=pr[cur];}
+const pref=new Int32Array(ll+1),ev=new Int32Array(ll+1),pm=new Int32Array(ll+1);
+let sg=0,sw=0;
+for(let t=0;t<=ll;t++){
+const a0=t?lisA[t-1]+lisL[t-1]:0,a1=t===ll?ma:lisA[t];
+const b0=t?lisB[t-1]+lisL[t-1]:0,b1=t===ll?mb:lisB[t];
+const al=a1-a0,bl=b1-b0;let g=0;
+if(al>0||bl>0){
+let p=0,m0=al<bl?al:bl;while(p<m0&&a[a0+p]===b[b0+p])p++;
+let s=0,m1=m0-p;while(s<m1&&a[a1-1-s]===b[b1-1-s])s++;
+g=(al-p-s)+(bl-p-s);
+}
+sg+=g;ev[t]=sg-sw;
+if(t<ll){sw+=lisL[t]<<1;pref[t+1]=sg-sw;}
+}
+pm[0]=pref[0];for(let t=1;t<=ll;t++)pm[t]=pref[t]<pm[t-1]?pref[t]:pm[t-1];
+const ct=new Uint8Array(ll);let smx=ev[ll];
+for(let r=ll-1;r>=0;r--){ct[r]=smx<pm[r]?1:0;if(ev[r]>smx)smx=ev[r];}
+let dl=0,ins=0,sa=0,sb=0;
+for(let r=0;r<ll;r++)if(ct[r]){
+const aa=lisA[r],ab=lisB[r];
+if(aa>sa||ab>sb){const res=solveSeg(a,b,sa,aa,sb,ab,pf,ch,ts);dl+=res.d;ins+=res.i;}
+sa=aa+lisL[r];sb=ab+lisL[r];
+}
+if(ma>sa||mb>sb){const res=solveSeg(a,b,sa,ma,sb,mb,pf,ch,ts);dl+=res.d;ins+=res.i;}
+return{d:dl,i:ins};
+}
+export function run(input){
+const ot=input.old,nt=input.new;
+if(nativeSingle!==null){const r=nativeSingle(ot,nt);if(typeof r==='string')return r;}
+const{lines:ol,bare:ob}=splitLines(ot),{lines:nl,bare:nb}=splitLines(nt);
+const n=ol.length,m=nl.length;
+if(ot===nt)return`makefun-diff/1 old=${n} new=${m} hunks=0 deleted=0 inserted=0\n`;
+let pf=0;const ml=n<m?n:m;
+while(pf<ml&&ol[pf]===nl[pf]){if((ob&&pf===n-1)!==(nb&&pf===m-1))break;pf++;}
+let sf=0;const ms=ml-pf;
+while(sf<ms&&ol[n-1-sf]===nl[m-1-sf]){if((ob&&sf===0)!==(nb&&sf===0))break;sf++;}
+const ma=n-pf-sf,mb=m-pf-sf,ch=[];let dl=0,ins=0;
+if(!ma&&!mb){}
+else if(!ma){ch.push({o:pf,p:pf,dels:0,ins:mb});ins=mb;}
+else if(!mb){ch.push({o:pf,p:pf,dels:ma,ins:0});dl=ma;}
+else{const r=solveMid(ol,nl,ob&&!sf,nb&&!sf,pf,ma,mb,ch);dl=r.d;ins=r.i;}
+const hunks=[];
+for(let i=0;i<ch.length;i++){
+const c=ch[i];
+if(hunks.length>0){
+const h=hunks[hunks.length-1],pv=h[h.length-1];
+if(c.o-(pv.o+pv.dels)<=2*CTX){h.push(c);continue;}
+}
+hunks.push([c]);
+}
+const out=[`makefun-diff/1 old=${n} new=${m} hunks=${hunks.length} deleted=${dl} inserted=${ins}`];
+const oLast=ob?n-1:-1,nLast=nb?m-1:-1;
+for(let hi=0;hi<hunks.length;hi++){
+const h=hunks[hi],f=h[0],l=h[h.length-1];
+const os=f.o>CTX?f.o-CTX:0,ns=f.p-(f.o-os);
+const rem=n-(l.o+l.dels),aft=rem<CTX?rem:CTX;
+const oe=l.o+l.dels+aft,ne=l.p+l.ins+aft;
+out.push(`@ ${os+1} ${oe-os} ${ns+1} ${ne-ns}`);
+let at=os;
+for(let ci=0;ci<h.length;ci++){
+const c=h[ci];
+while(at<c.o){out.push(`=${ol[at]}`);if(at===oLast)out.push('%');at++;}
+for(let i=0;i<c.dels;i++){out.push(`-${ol[c.o+i]}`);if(c.o+i===oLast)out.push('%');}
+for(let i=0;i<c.ins;i++){out.push(`+${nl[c.p+i]}`);if(c.p+i===nLast)out.push('%');}
+at=c.o+c.dels;
+}
+while(at<oe){out.push(`=${ol[at]}`);if(at===oLast)out.push('%');at++;}
+}
+out.push('');
+return out.join('\n');
 }

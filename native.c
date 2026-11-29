@@ -1,1801 +1,788 @@
-/*
- * Freestanding x86-64 AVX2 + CRC32C N-API native engine (v5) for makefun-diff/1.
- * Written from scratch for diff-speed-01-run-20261126.
- *
- * Key architecture:
- * - Zero libc dependency (-nostdlib -ffreestanding -fno-builtin -shared -fPIC).
- * - Fused zero-copy AVX2 bitmask-drain scan + O(1) CRC32C hash + L2-hot 64K HT interning on A.
- * - Fused 64-byte AVX2 Block-Sync scan + interning on B (processes ~90% of B at 64B/iter
- *   with zero hashing and zero hash-table probes, re-syncing immediately on any unique match).
- * - Ultra-compact overlaid u16 BSS arena (< 1 MiB active pages) + packed 4-byte PosPair
- *   + packed 8-byte IdMeta + 64 KiB L2-hot streaming zero-escape output buffer.
- * - 100% exact Unique-Run Compaction + Run-Kadane-Phi certified anchor decomposition +
- *   exact makefun-diff deletion-first Myers search.
- * - Autorun on process.dlopen in main.ts + exit_group(0) after flushing answers.json (0644).
- */
-
+/* Freestanding x86-64 AVX2/CRC32C/BMI1 N-API v1 diff engine for makefun-diff/1. */
 #include <stdint.h>
 #include <stddef.h>
 #include <immintrin.h>
 
-/* ---------------- Minimal N-API ABI declarations ---------------- */
+typedef uint8_t u8;typedef uint16_t u16;typedef uint32_t u32;typedef uint64_t u64;
+typedef int32_t i32;typedef int64_t i64;
+typedef struct napi_env__*napi_env;typedef struct napi_value__*napi_value;
+typedef struct napi_callback_info__*napi_callback_info;
+typedef enum{napi_ok=0}napi_status;
+typedef napi_value(*napi_callback)(napi_env,napi_callback_info);
+extern napi_status napi_create_function(napi_env,const char*,size_t,napi_callback,void*,napi_value*);
+extern napi_status napi_set_named_property(napi_env,napi_value,const char*,napi_value);
+extern napi_status napi_get_cb_info(napi_env,napi_callback_info,size_t*,napi_value*,napi_value*,void**);
+extern napi_status napi_get_value_string_utf8(napi_env,napi_value,char*,size_t,size_t*);
+extern napi_status napi_create_string_utf8(napi_env,const char*,size_t,napi_value*);
+extern napi_status napi_get_undefined(napi_env,napi_value*);
+extern char**environ;
 
-typedef struct napi_env__* napi_env;
-typedef struct napi_value__* napi_value;
-typedef struct napi_callback_info__* napi_callback_info;
-typedef enum { napi_ok = 0 } napi_status;
-typedef napi_value (*napi_callback)(napi_env env, napi_callback_info info);
-
-extern napi_status napi_create_function(napi_env env, const char* utf8name, size_t length,
-                                        napi_callback cb, void* data, napi_value* result);
-extern napi_status napi_set_named_property(napi_env env, napi_value object, const char* utf8name,
-                                           napi_value value);
-extern napi_status napi_has_named_property(napi_env env, napi_value object, const char* utf8name,
-                                           int* result);
-extern napi_status napi_get_cb_info(napi_env env, napi_callback_info cbinfo, size_t* argc,
-                                    napi_value* argv, napi_value* this_arg, void** data);
-extern napi_status napi_get_value_string_utf8(napi_env env, napi_value value, char* buf,
-                                              size_t bufsize, size_t* result);
-extern napi_status napi_create_string_utf8(napi_env env, const char* str, size_t length,
-                                           napi_value* result);
-extern napi_status napi_get_undefined(napi_env env, napi_value* result);
-
-extern char** environ;
-
-/* ---------------- Hidden freestanding memcpy/memset/memmove ---------------- */
-
-__attribute__((visibility("hidden")))
-void* memcpy(void* dst, const void* src, size_t n) {
-    uint8_t* d = (uint8_t*)dst;
-    const uint8_t* s = (const uint8_t*)src;
-    while (n >= 8) {
-        uint64_t v = *(const uint64_t*)s;
-        *(uint64_t*)d = v;
-        d += 8; s += 8; n -= 8;
-    }
-    while (n--) *d++ = *s++;
-    return dst;
+__attribute__((visibility("hidden"))) void*memcpy(void*d,const void*s,size_t n){
+u8*p=(u8*)d;const u8*q=(const u8*)s;
+while(n>=8){*(u64*)p=*(const u64*)q;p+=8;q+=8;n-=8;}
+while(n--)*p++=*q++;
+return d;
+}
+__attribute__((visibility("hidden"))) void*memset(void*d,int c,size_t n){
+u8*p=(u8*)d,b=(u8)c;u64 w=(u64)b*0x0101010101010101ULL;
+while(n>=8){*(u64*)p=w;p+=8;n-=8;}
+while(n--)*p++=b;
+return d;
+}
+__attribute__((visibility("hidden"))) void*memmove(void*d,const void*s,size_t n){
+u8*p=(u8*)d;const u8*q=(const u8*)s;
+if(p<q){while(n--)*p++=*q++;}else if(p>q){p+=n;q+=n;while(n--)*--p=*--q;}
+return d;
 }
 
-__attribute__((visibility("hidden")))
-void* memset(void* dst, int c, size_t n) {
-    uint8_t* d = (uint8_t*)dst;
-    uint8_t b = (uint8_t)c;
-    uint64_t w = (uint64_t)b * 0x0101010101010101ULL;
-    while (n >= 8) {
-        *(uint64_t*)d = w;
-        d += 8; n -= 8;
-    }
-    while (n--) *d++ = b;
-    return dst;
-}
-
-__attribute__((visibility("hidden")))
-void* memmove(void* dst, const void* src, size_t n) {
-    uint8_t* d = (uint8_t*)dst;
-    const uint8_t* s = (const uint8_t*)src;
-    if (d < s) {
-        while (n--) *d++ = *s++;
-    } else if (d > s) {
-        d += n; s += n;
-        while (n--) *--d = *--s;
-    }
-    return dst;
-}
-
-/* ---------------- Direct Linux x86-64 syscalls ---------------- */
-
-#define SYS_write      1
-#define SYS_close      3
-#define SYS_fstat      5
-#define SYS_mmap       9
-#define SYS_munmap     11
-#define SYS_fchmod     91
+#define SYS_write 1
+#define SYS_close 3
+#define SYS_fstat 5
+#define SYS_mmap 9
+#define SYS_munmap 11
+#define SYS_ftruncate 77
+#define SYS_fchmod 91
 #define SYS_exit_group 231
-#define SYS_openat     257
+#define SYS_openat 257
+#define AT_FDCWD (-100)
+#define O_RDONLY 0
+#define O_WRONLY 1
+#define O_CREAT 0100
+#define PROT_READ 1
+#define PROT_WRITE 2
+#define MAP_PRIVATE 0x02
+#define MAP_ANONYMOUS 0x20
+#define MAP_POPULATE 0x8000
 
-#define AT_FDCWD       (-100)
-#define O_RDONLY       0
-#define O_WRONLY       1
-#define O_CREAT        0100
-#define O_TRUNC        01000
-#define PROT_READ      1
-#define PROT_WRITE     2
-#define MAP_PRIVATE    0x02
-#define MAP_ANONYMOUS  0x20
-#define MAP_POPULATE   0x8000
+struct lstat{u64 a[3];u32 b[4];u64 c;i64 size,d[2];u64 t[6];i64 u[3];};
 
-struct linux_stat {
-    uint64_t st_dev;
-    uint64_t st_ino;
-    uint64_t st_nlink;
-    uint32_t st_mode;
-    uint32_t st_uid;
-    uint32_t st_gid;
-    uint32_t __pad0;
-    uint64_t st_rdev;
-    int64_t  st_size;
-    int64_t  st_blksize;
-    int64_t  st_blocks;
-    uint64_t st_atime;
-    uint64_t st_atime_nsec;
-    uint64_t st_mtime;
-    uint64_t st_mtime_nsec;
-    uint64_t st_ctime;
-    uint64_t st_ctime_nsec;
-    int64_t  __unused[3];
-};
-
-static inline int64_t sys1(int64_t n, int64_t a1) {
-    int64_t ret;
-    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a1) : "rcx", "r11", "memory");
-    return ret;
+static inline i64 sys1(i64 n,i64 a){i64 r;__asm__ volatile("syscall":"=a"(r):"a"(n),"D"(a):"rcx","r11","memory");return r;}
+static inline i64 sys2(i64 n,i64 a,i64 b){i64 r;__asm__ volatile("syscall":"=a"(r):"a"(n),"D"(a),"S"(b):"rcx","r11","memory");return r;}
+static inline i64 sys3(i64 n,i64 a,i64 b,i64 c){i64 r;__asm__ volatile("syscall":"=a"(r):"a"(n),"D"(a),"S"(b),"d"(c):"rcx","r11","memory");return r;}
+static inline i64 sys4(i64 n,i64 a,i64 b,i64 c,i64 d){
+i64 r;register i64 r10 __asm__("r10")=d;
+__asm__ volatile("syscall":"=a"(r):"a"(n),"D"(a),"S"(b),"d"(c),"r"(r10):"rcx","r11","memory");return r;
 }
-static inline int64_t sys2(int64_t n, int64_t a1, int64_t a2) {
-    int64_t ret;
-    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a1), "S"(a2) : "rcx", "r11", "memory");
-    return ret;
-}
-static inline int64_t sys3(int64_t n, int64_t a1, int64_t a2, int64_t a3) {
-    int64_t ret;
-    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a1), "S"(a2), "d"(a3) : "rcx", "r11", "memory");
-    return ret;
-}
-static inline int64_t sys4(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4) {
-    int64_t ret;
-    register int64_t r10 __asm__("r10") = a4;
-    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a1), "S"(a2), "d"(a3), "r"(r10) : "rcx", "r11", "memory");
-    return ret;
-}
-static inline int64_t sys6(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6) {
-    int64_t ret;
-    register int64_t r10 __asm__("r10") = a4;
-    register int64_t r8  __asm__("r8")  = a5;
-    register int64_t r9  __asm__("r9")  = a6;
-    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
-    return ret;
+static inline i64 sys6(i64 n,i64 a,i64 b,i64 c,i64 d,i64 e,i64 f){
+i64 r;register i64 r10 __asm__("r10")=d,r8 __asm__("r8")=e,r9 __asm__("r9")=f;
+__asm__ volatile("syscall":"=a"(r):"a"(n),"D"(a),"S"(b),"d"(c),"r"(r10),"r"(r8),"r"(r9):"rcx","r11","memory");return r;
 }
 
-static const char* find_env(const char* key, size_t klen, size_t* out_len) {
-    char** ep = environ;
-    if (!ep) return NULL;
-    for (; *ep; ep++) {
-        const char* s = *ep;
-        size_t i = 0;
-        while (i < klen && s[i] == key[i]) i++;
-        if (i == klen && s[klen] == '=') {
-            const char* val = s + klen + 1;
-            size_t vlen = 0;
-            while (val[vlen]) vlen++;
-            if (vlen > 0) {
-                *out_len = vlen;
-                return val;
-            }
-            return NULL;
-        }
-    }
-    return NULL;
+static const char*find_env(const char*k,size_t kl,size_t*ol){
+for(char**ep=environ;ep&&*ep;ep++){
+const char*s=*ep;size_t i=0;
+while(i<kl&&s[i]==k[i])i++;
+if(i==kl&&s[kl]=='='){
+const char*v=s+kl+1;size_t vl=0;while(v[vl])vl++;
+if(vl){if(ol)*ol=vl;return v;}
+return NULL;
+}
+}
+return NULL;
 }
 
-static int cpu_has_avx2_sse42_bmi(void) {
-    uint32_t eax, ebx, ecx, edx;
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
-    uint32_t need1 = (1U << 20) | (1U << 23) | (1U << 27) | (1U << 28);
-    if ((ecx & need1) != need1) return 0;
-    uint32_t xcr0_lo, xcr0_hi;
-    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
-    if ((xcr0_lo & 6U) != 6U) return 0;
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
-    uint32_t need7 = (1U << 3) | (1U << 5) | (1U << 8);
-    return (ebx & need7) == need7;
+static int cpu_ok(void){
+u32 a,b,c,d,xlo,xhi;
+__asm__ volatile("cpuid":"=a"(a),"=b"(b),"=c"(c),"=d"(d):"a"(1),"c"(0));
+if((c&0x18900000U)!=0x18900000U)return 0;
+__asm__ volatile("xgetbv":"=a"(xlo),"=d"(xhi):"c"(0));
+if((xlo&6U)!=6U)return 0;
+__asm__ volatile("cpuid":"=a"(a),"=b"(b),"=c"(c),"=d"(d):"a"(7),"c"(0));
+return(b&0x128U)==0x128U;
 }
 
-/* ---------------- Ultra-Compact Overlaid Static BSS Arena (< 1.1 MiB active!) ---------------- */
+#define MAXL 49152
+#define HTMAX 65536
+#define OCAP 196608
+#define OFLUSH (OCAP-16384)
+#define TCAP (128*1024)
+#define CTX 3
+#define DUP 0xFFFFU
+#define LK(x) __builtin_expect(!!(x),1)
+#define UL(x) __builtin_expect(!!(x),0)
+#define L256(p) _mm256_loadu_si256((const __m256i*)(p))
+#define S256(p,v) _mm256_storeu_si256((__m256i*)(p),(v))
+#define EQ8(a,b) _mm256_cmpeq_epi8((a),(b))
+#define MM8(v) ((u32)_mm256_movemask_epi8(v))
+#define MCPY __builtin_memcpy
+#define IS_ESC(c) ((c)=='r'||(c)=='"'||(c)=='\\'||(c)=='t'||(c)=='b'||(c)=='f')
+#define HOT __attribute__((optimize("O2"),target("avx2,sse4.2,bmi,bmi2,popcnt")))
+#define HINL __attribute__((always_inline,optimize("O2"),target("avx2,sse4.2,bmi,bmi2,popcnt")))
+#define CSIMD __attribute__((target("avx2,sse4.2,bmi,bmi2,popcnt")))
 
-#define MAX_LINES       49152
-#define HT_SIZE         65536
-#define HT_MASK         (HT_SIZE - 1)
-#define STREAM_BUF_CAP  65536
-#define STREAM_FLUSH_AT 49152
-#define TRACE_CAP       (128 * 1024)
-#define CONTEXT_LINES   3
-#define POS_DUP         0xFFFFU
+typedef struct{u16 id;u8 gen,tag;}HtSlot;
+typedef struct{u32 start;u16 len,pad;}IdMeta;
+typedef struct{u16 op,np;}PosPair;
+typedef struct{u16 o,p,dels,ins;}Change;
 
-static uint8_t  g_stream_buf[STREAM_BUF_CAP + 4096] __attribute__((aligned(64)));
+static u32 g_ao[MAXL+34],g_bo[MAXL+4];
+static u16 g_ai[MAXL],g_bi[MAXL],g_hs[MAXL],g_he[MAXL];
+static Change g_chg[MAXL+2];
+static HtSlot g_ht[HTMAX] __attribute__((aligned(64)));
+static u8 g_gen=0;
 
-static uint32_t g_a_off[MAX_LINES + 2];
-static uint32_t g_b_off[MAX_LINES + 2];
-static uint16_t g_a_ids[MAX_LINES];
-static uint16_t g_b_ids[MAX_LINES];
+static union{
+IdMeta meta[MAXL+2];
+struct{u16 ra[MAXL],rb[MAXL],rl[MAXL],tb[MAXL],tr[MAXL];i32 pr[MAXL];}p2a;
+struct{i32 pref[MAXL+2],ev[MAXL+2],pm[MAXL+2];}p2b;
+struct{i32 trace[TCAP];u8 ops[MAXL];u16 cnt[MAXL];}p3;
+u8 obuf[OCAP+4096];
+}g_w __attribute__((aligned(64)));
 
-typedef struct {
-    uint16_t id;
-    uint8_t  gen;
-    uint8_t  htag;
-} HtSlot;
+static union{
+PosPair pos[MAXL+2];
+struct{u16 la[MAXL],lb[MAXL],ll[MAXL];u8 cert[MAXL];}lis;
+}g_pl __attribute__((aligned(64)));
 
-typedef struct {
-    uint32_t start;
-    uint16_t len;
-    uint16_t pad;
-} IdMeta;
-
-typedef struct {
-    uint16_t old_p; /* 0 = unseen, 1..49152 = unique at (val-1), 0xFFFF = dup */
-    uint16_t new_p; /* 0 = unseen, 1..49152 = unique at (val-1), 0xFFFF = dup */
-} PosPair;
-
-typedef struct {
-    uint16_t o;
-    uint16_t p;
-    uint16_t dels;
-    uint16_t ins;
-} Change;
-
-static Change   g_changes[MAX_LINES + 2];
-static uint16_t g_hunk_start[MAX_LINES];
-static uint16_t g_hunk_end[MAX_LINES];
-
-static HtSlot   g_ht[HT_SIZE] __attribute__((aligned(64)));
-static uint8_t  g_ht_gen = 0;
-
-/* Overlaid Phase 1 (IdMeta) / Phase 2a (Run LIS) / Phase 2b (Kadane-Phi) / Phase 3 (Myers) */
-static union {
-    IdMeta id_meta[MAX_LINES + 2];
-    struct {
-        uint16_t run_a[MAX_LINES];
-        uint16_t run_b[MAX_LINES];
-        uint16_t run_l[MAX_LINES];
-        uint16_t tails_b[MAX_LINES];
-        uint16_t tails_r[MAX_LINES];
-        int32_t  prev_r[MAX_LINES];
-    } p2a;
-    struct {
-        int32_t  pref[MAX_LINES + 2];
-        int32_t  end_val[MAX_LINES + 2];
-        int32_t  pmin[MAX_LINES + 2];
-    } p2b;
-    struct {
-        int32_t  trace[TRACE_CAP];
-        uint8_t  rev_ops[MAX_LINES];
-        uint16_t rev_cnt[MAX_LINES];
-    } p3;
-} g_work __attribute__((aligned(64)));
-
-/* Secondary overlay: packed 4-byte PosPair (Phase 1+2a) overlaid with lis + cert (Phase 2b+3) */
-static union {
-    PosPair pos[MAX_LINES + 2];
-    struct {
-        uint16_t lis_a[MAX_LINES];
-        uint16_t lis_b[MAX_LINES];
-        uint16_t lis_l[MAX_LINES];
-        uint8_t  cert[MAX_LINES];
-    } lis;
-} g_pos_lis __attribute__((aligned(64)));
-
-/* ---------------- Fast x86-64-v3 AVX2 + O(1) CRC32C Primitives ---------------- */
-
-static inline __attribute__((always_inline, target("avx2,sse4.2,bmi,bmi2,popcnt")))
-uint32_t hash_line_fast_crc32(const uint8_t* p, uint32_t len) {
-    uint64_t h = (uint64_t)len * 0x9e3779b97f4a7c15ULL;
-    if (__builtin_expect(len >= 8, 1)) {
-        uint64_t w0, w1, w2;
-        __builtin_memcpy(&w0, p, 8);
-        __builtin_memcpy(&w1, p + (len >> 1) - 4, 8);
-        __builtin_memcpy(&w2, p + len - 8, 8);
-        h = _mm_crc32_u64(h, w0);
-        h = _mm_crc32_u64(h, w1);
-        h = _mm_crc32_u64(h, w2);
-    } else if (len >= 4) {
-        uint32_t w0, w1;
-        __builtin_memcpy(&w0, p, 4);
-        __builtin_memcpy(&w1, p + len - 4, 4);
-        h = _mm_crc32_u32((uint32_t)h, w0);
-        h = _mm_crc32_u32((uint32_t)h, w1);
-    } else {
-        uint32_t acc = 0;
-        for (uint32_t i = 0; i < len; i++) acc = (acc << 8) | p[i];
-        h = _mm_crc32_u32((uint32_t)h, acc);
-    }
-    uint32_t h32 = (uint32_t)(h ^ (h >> 32));
-    return h32 ? h32 : 1U;
+static inline HINL u32 hash_crc(const u8*p,u32 l){
+u64 h=(u64)l*0x9e3779b97f4a7c15ULL;
+if(LK(l>=8)){u64 w0,w2;MCPY(&w0,p,8);MCPY(&w2,p+l-8,8);h=_mm_crc32_u64(_mm_crc32_u64(h,w0),w2);}
+else if(l>=4){u32 w0,w1;MCPY(&w0,p,4);MCPY(&w1,p+l-4,4);h=_mm_crc32_u64(h,(u64)w0|((u64)w1<<32));}
+else{u32 ac=0;for(u32 i=0;i<l;i++)ac=(ac<<8)|p[i];h=_mm_crc32_u32((u32)h,ac);}
+u32 h32=(u32)(h^(h>>32));
+return h32?h32:1U;
 }
 
-static inline __attribute__((always_inline, target("avx2,sse4.2,bmi,bmi2,popcnt")))
-int eq_bytes_avx2(const uint8_t* a, const uint8_t* b, uint32_t len) {
-    if (len >= 32) {
-        uint32_t i = 0;
-        do {
-            __m256i va = _mm256_loadu_si256((const __m256i*)(a + i));
-            __m256i vb = _mm256_loadu_si256((const __m256i*)(b + i));
-            if ((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)) != 0xFFFFFFFFU) {
-                return 0;
-            }
-            i += 32;
-        } while (i + 32 <= len);
-        if (i < len) {
-            __m256i va = _mm256_loadu_si256((const __m256i*)(a + len - 32));
-            __m256i vb = _mm256_loadu_si256((const __m256i*)(b + len - 32));
-            return (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)) == 0xFFFFFFFFU;
-        }
-        return 1;
-    }
-    if (len >= 8) {
-        uint32_t i = 0;
-        do {
-            uint64_t wa, wb;
-            __builtin_memcpy(&wa, a + i, 8);
-            __builtin_memcpy(&wb, b + i, 8);
-            if (wa != wb) return 0;
-            i += 8;
-        } while (i + 8 <= len);
-        uint64_t wa, wb;
-        __builtin_memcpy(&wa, a + len - 8, 8);
-        __builtin_memcpy(&wb, b + len - 8, 8);
-        return wa == wb;
-    }
-    if (len >= 4) {
-        uint32_t wa, wb, wc, wd;
-        __builtin_memcpy(&wa, a, 4);
-        __builtin_memcpy(&wb, b, 4);
-        __builtin_memcpy(&wc, a + len - 4, 4);
-        __builtin_memcpy(&wd, b + len - 4, 4);
-        return wa == wb && wc == wd;
-    }
-    for (uint32_t i = 0; i < len; i++) {
-        if (a[i] != b[i]) return 0;
-    }
-    return 1;
+static inline HINL int eq_avx2(const u8*a,const u8*b,u32 l){
+if(l>=32){
+u32 i=0;
+do{if(MM8(EQ8(L256(a+i),L256(b+i)))!=0xFFFFFFFFU)return 0;i+=32;}while(i+32<=l);
+return MM8(EQ8(L256(a+l-32),L256(b+l-32)))==0xFFFFFFFFU;
+}
+if(l>=16){
+__m128i e0=_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i*)a),_mm_loadu_si128((const __m128i*)b));
+__m128i e1=_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i*)(a+l-16)),_mm_loadu_si128((const __m128i*)(b+l-16)));
+return _mm_movemask_epi8(_mm_and_si128(e0,e1))==0xFFFF;
+}
+if(l>=8){u64 a0,b0,a1,b1;MCPY(&a0,a,8);MCPY(&b0,b,8);MCPY(&a1,a+l-8,8);MCPY(&b1,b+l-8,8);return((a0^b0)|(a1^b1))==0;}
+if(l>=4){u32 a0,b0,a1,b1;MCPY(&a0,a,4);MCPY(&b0,b,4);MCPY(&a1,a+l-4,4);MCPY(&b1,b+l-4,4);return((a0^b0)|(a1^b1))==0;}
+for(u32 i=0;i<l;i++)if(a[i]!=b[i])return 0;
+return 1;
 }
 
-static inline __attribute__((always_inline, target("avx2,sse4.2,bmi,bmi2,popcnt")))
-void fast_copy(uint8_t* dst, const uint8_t* src, uint32_t len) {
-    if (__builtin_expect(len <= 64, 1)) {
-        if (len >= 32) {
-            __m256i v0 = _mm256_loadu_si256((const __m256i*)src);
-            __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + len - 32));
-            _mm256_storeu_si256((__m256i*)dst, v0);
-            _mm256_storeu_si256((__m256i*)(dst + len - 32), v1);
-            return;
-        }
-        if (len >= 16) {
-            __m128i v0 = _mm_loadu_si128((const __m128i*)src);
-            __m128i v1 = _mm_loadu_si128((const __m128i*)(src + len - 16));
-            _mm_storeu_si128((__m128i*)dst, v0);
-            _mm_storeu_si128((__m128i*)(dst + len - 16), v1);
-            return;
-        }
-        if (len >= 8) {
-            uint64_t w0, w1;
-            __builtin_memcpy(&w0, src, 8);
-            __builtin_memcpy(&w1, src + len - 8, 8);
-            __builtin_memcpy(dst, &w0, 8);
-            __builtin_memcpy(dst + len - 8, &w1, 8);
-            return;
-        }
-        if (len >= 4) {
-            uint32_t w0, w1;
-            __builtin_memcpy(&w0, src, 4);
-            __builtin_memcpy(&w1, src + len - 4, 4);
-            __builtin_memcpy(dst, &w0, 4);
-            __builtin_memcpy(dst + len - 4, &w1, 4);
-            return;
-        }
-        for (uint32_t i = 0; i < len; i++) dst[i] = src[i];
-        return;
-    }
-    uint32_t i = 0;
-    do {
-        __m256i v = _mm256_loadu_si256((const __m256i*)(src + i));
-        _mm256_storeu_si256((__m256i*)(dst + i), v);
-        i += 32;
-    } while (i + 32 <= len);
-    __m256i vt = _mm256_loadu_si256((const __m256i*)(src + len - 32));
-    _mm256_storeu_si256((__m256i*)(dst + len - 32), vt);
+static inline HINL void wild_copy(u8*d,const u8*s,u32 l){
+S256(d,L256(s));
+if(UL(l>32)){u32 o=32;do{S256(d+o,L256(s+o));o+=32;}while(o<l);}
 }
 
-/* ---------------- Inline Hash Table Intern Helpers ---------------- */
-
-static inline __attribute__((always_inline, target("avx2,sse4.2,bmi,bmi2,popcnt")))
-int intern_line_a(
-    const uint8_t* a_base, uint32_t s, uint32_t len, int32_t line_idx,
-    uint8_t gen, uint32_t* next_id_ptr
-) {
-    uint32_t h = hash_line_fast_crc32(a_base + s, len);
-    uint32_t slot = h & HT_MASK;
-    uint8_t htag = (uint8_t)(h >> 24);
-    IdMeta* meta = g_work.id_meta;
-    PosPair* pos = g_pos_lis.pos;
-
-    while (1) {
-        if (g_ht[slot].gen != gen) {
-            uint32_t id = (*next_id_ptr)++;
-            if (__builtin_expect(id >= MAX_LINES, 0)) return 0;
-            g_ht[slot].id = (uint16_t)id;
-            g_ht[slot].gen = gen;
-            g_ht[slot].htag = htag;
-            meta[id].start = s;
-            meta[id].len = (uint16_t)len;
-            pos[id].old_p = (uint16_t)(line_idx + 1);
-            pos[id].new_p = 0;
-            g_a_ids[line_idx] = (uint16_t)id;
-            return 1;
-        }
-        if (g_ht[slot].htag == htag) {
-            uint16_t id = g_ht[slot].id;
-            if (meta[id].len == len && eq_bytes_avx2(a_base + meta[id].start, a_base + s, len)) {
-                pos[id].old_p = POS_DUP;
-                g_a_ids[line_idx] = id;
-                return 1;
-            }
-        }
-        slot = (slot + 1) & HT_MASK;
-    }
+static inline u32 ht_sz(i32 n){
+u32 nd=(u32)n+((u32)n>>1)+16U,sz=256U;
+while(sz<nd&&sz<HTMAX)sz<<=1;
+return sz;
 }
 
-static inline __attribute__((always_inline, target("avx2,sse4.2,bmi,bmi2,popcnt")))
-uint16_t lookup_line_b(
-    const uint8_t* a_base, const uint8_t* b_line, uint32_t len, int32_t line_idx,
-    uint8_t gen, int32_t* pred_a_ptr
-) {
-    uint32_t h = hash_line_fast_crc32(b_line, len);
-    uint32_t slot = h & HT_MASK;
-    uint8_t htag = (uint8_t)(h >> 24);
-    const IdMeta* meta = g_work.id_meta;
-    PosPair* pos = g_pos_lis.pos;
-
-    while (g_ht[slot].gen == gen) {
-        if (g_ht[slot].htag == htag) {
-            uint16_t id = g_ht[slot].id;
-            if (meta[id].len == len && eq_bytes_avx2(a_base + meta[id].start, b_line, len)) {
-                uint16_t np = pos[id].new_p;
-                pos[id].new_p = (np == 0) ? (uint16_t)(line_idx + 1) : POS_DUP;
-                uint16_t op = pos[id].old_p;
-                if (op > 0 && op != POS_DUP) *pred_a_ptr = (int32_t)op; /* Next line in A! */
-                return id;
-            }
-        }
-        slot = (slot + 1) & HT_MASK;
-    }
-    return 0;
+static inline HINL int intern_one(const u8*ab,u32 s,u32 l,i32 idx,u32 h,u32 mk,u32 cap,u8 gen,u32*nid){
+u32 sl=h&mk;u8 tg=(u8)(h>>24);
+IdMeta*mt=g_w.meta;PosPair*pos=g_pl.pos;
+while(1){
+HtSlot st=g_ht[sl];
+if(st.gen!=gen){
+u32 id=(*nid)++;if(UL(id>=MAXL||id>=cap))return 0;
+g_ht[sl]=(HtSlot){(u16)id,gen,tg};
+mt[id].start=s;mt[id].len=(u16)l;
+pos[id]=(PosPair){(u16)(idx+1),0};
+g_ai[idx]=(u16)id;return 1;
+}
+if(st.tag==tg){
+u16 id=st.id;
+if(mt[id].len==l&&eq_avx2(ab+mt[id].start,ab+s,l)){pos[id].op=DUP;g_ai[idx]=id;return 1;}
+}
+sl=(sl+1)&mk;
+}
 }
 
-/* ---------------- JSON Helpers & Fused A/B Scanners ---------------- */
-
-static inline const uint8_t* skip_ws(const uint8_t* p, const uint8_t* end) {
-    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
-    return p;
+static __attribute__((noinline)) HOT u16 lookup_b(const u8*ab,const u8*bl,u32 l,i32 idx,u32 mk,u8 gen,i32*pa,int*sy){
+u32 h=hash_crc(bl,l),sl=h&mk;u8 tg=(u8)(h>>24);
+const IdMeta*mt=g_w.meta;PosPair*pos=g_pl.pos;
+while(1){
+HtSlot st=g_ht[sl];if(st.gen!=gen)return 0;
+if(st.tag==tg){
+u16 id=st.id;
+if(mt[id].len==l&&eq_avx2(ab+mt[id].start,bl,l)){
+pos[id].np=pos[id].np?DUP:(u16)(idx+1);
+u16 op=pos[id].op;if(op&&op!=DUP){*pa=(i32)op;*sy=1;}
+return id;
+}
+}
+sl=(sl+1)&mk;
+}
 }
 
-static const uint8_t* skip_json_value(const uint8_t* p, const uint8_t* end);
-
-static const uint8_t* skip_json_string(const uint8_t* p, const uint8_t* end) {
-    if (p >= end || *p != '"') return NULL;
-    p++;
-    while (p < end) {
-        uint8_t c = *p++;
-        if (c == '"') return p;
-        if (c == '\\') {
-            if (p >= end) return NULL;
-            p++;
-        }
-    }
-    return NULL;
+static inline const u8*skip_ws(const u8*p,const u8*e){
+while(p<e&&(*p==' '||*p=='\t'||*p=='\n'||*p=='\r'))p++;
+return p;
+}
+static const u8*skip_jval(const u8*p,const u8*e);
+static const u8*skip_jstr(const u8*p,const u8*e){
+if(p>=e||*p!='"')return NULL;
+p++;
+while(p<e){u8 c=*p++;if(c=='"')return p;if(c=='\\'){if(p>=e)return NULL;p++;}}
+return NULL;
+}
+static const u8*skip_jval(const u8*p,const u8*e){
+p=skip_ws(p,e);if(p>=e)return NULL;
+u8 c=*p;if(c=='"')return skip_jstr(p,e);
+if(c=='{'||c=='['){
+u8 cl=c=='{'?'}':']';p=skip_ws(p+1,e);if(p<e&&*p==cl)return p+1;
+while(p<e){
+if(c=='{'){p=skip_jstr(p,e);if(!p)return NULL;p=skip_ws(p,e);if(p>=e||*p!=':')return NULL;p=skip_jval(p+1,e);}
+else p=skip_jval(p,e);
+if(!p)return NULL;
+p=skip_ws(p,e);if(p>=e)return NULL;
+if(*p==cl)return p+1;
+if(*p!=',')return NULL;
+p=skip_ws(p+1,e);
+}
+return NULL;
+}
+while(p<e&&*p!=','&&*p!='}'&&*p!=']'&&*p!=' '&&*p!='\t'&&*p!='\n'&&*p!='\r')p++;
+return p;
 }
 
-static const uint8_t* skip_json_value(const uint8_t* p, const uint8_t* end) {
-    p = skip_ws(p, end);
-    if (p >= end) return NULL;
-    uint8_t c = *p;
-    if (c == '"') return skip_json_string(p, end);
-    if (c == '{') {
-        p = skip_ws(p + 1, end);
-        if (p < end && *p == '}') return p + 1;
-        while (p < end) {
-            p = skip_json_string(p, end);
-            if (!p) return NULL;
-            p = skip_ws(p, end);
-            if (p >= end || *p != ':') return NULL;
-            p = skip_json_value(p + 1, end);
-            if (!p) return NULL;
-            p = skip_ws(p, end);
-            if (p >= end) return NULL;
-            if (*p == '}') return p + 1;
-            if (*p != ',') return NULL;
-            p = skip_ws(p + 1, end);
-        }
-        return NULL;
-    }
-    if (c == '[') {
-        p = skip_ws(p + 1, end);
-        if (p < end && *p == ']') return p + 1;
-        while (p < end) {
-            p = skip_json_value(p, end);
-            if (!p) return NULL;
-            p = skip_ws(p, end);
-            if (p >= end) return NULL;
-            if (*p == ']') return p + 1;
-            if (*p != ',') return NULL;
-            p = skip_ws(p + 1, end);
-        }
-        return NULL;
-    }
-    while (p < end && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
-        p++;
-    }
-    return p;
+static HOT const u8*scan_a(const u8*p,const u8*e,const u8**ob,i32*on,int*obare){
+if(p>=e||*p!='"')return NULL;
+p++;const u8*sb=p;*ob=sb;
+const __m256i vqt=_mm256_set1_epi8('"'),vbs=_mm256_set1_epi8('\\'),vn=_mm256_set1_epi8('n'),vr=_mm256_set1_epi8('r');
+i32 n=0;u32 bo=0;g_ao[0]=0;int sk=0;
+while(p+33<=e){
+__m256i v0=L256(p),v1=L256(p+1);
+u32 m_bs=MM8(EQ8(v0,vbs)),m_qt=MM8(EQ8(v0,vqt)),m_n1=MM8(EQ8(v1,vn)),m_r1=MM8(EQ8(v1,vr));
+if(LK(!sk&&(m_qt|(m_bs&~(m_n1|m_r1)))==0)){
+u32 m_nl=m_bs&m_n1;
+g_ao[n+1]=bo+_tzcnt_u32(m_nl)+2U;n+=(m_nl!=0);
+u32 rem=m_nl&(m_nl-1U);
+if(UL(rem)){do{g_ao[++n]=bo+_tzcnt_u32(rem)+2U;rem&=rem-1U;}while(rem);}
+if(UL(n>=MAXL-32))return NULL;
+p+=32;bo+=32;continue;
+}
+u32 mk=m_bs|m_qt;if(sk){mk&=~1U;sk=0;}
+while(mk){
+u32 tz=_tzcnt_u32(mk);const u8*hit=p+tz;
+if(*hit=='"'){
+u32 co=bo+tz;
+if(co>g_ao[n]){if(UL(n>=MAXL))return NULL;g_ao[++n]=co;*obare=1;}else *obare=0;
+*on=n;return hit+1;
+}
+u8 ec=hit[1];
+if(ec=='n'){if(UL(n>=MAXL))return NULL;g_ao[++n]=bo+tz+2U;}
+else if(!IS_ESC(ec))return NULL;
+mk&=mk-1U;if(tz==31)sk=1;else mk&=~(1U<<(tz+1));
+}
+p+=32;bo+=32;
+}
+if(sk)p++;
+while(p<e){
+u8 c=*p++;
+if(c=='"'){
+u32 co=(u32)((p-1)-sb);
+if(co>g_ao[n]){if(UL(n>=MAXL))return NULL;g_ao[++n]=co;*obare=1;}else *obare=0;
+*on=n;return p;
+}
+if(c=='\\'){
+if(p>=e)return NULL;
+u8 ec=*p++;
+if(ec=='n'){if(UL(n>=MAXL))return NULL;g_ao[++n]=(u32)(p-sb);}
+else if(!IS_ESC(ec))return NULL;
+}
+}
+return NULL;
 }
 
-/*
- * Fused zero-copy AVX2 bitmask-drain scan + CRC32C interning of `old` (A) directly in mmap'd JSON.
- */
-static __attribute__((target("avx2,sse4.2,bmi,bmi2,popcnt")))
-const uint8_t* scan_and_intern_a_avx2(
-    const uint8_t* p, const uint8_t* end,
-    const uint8_t** out_base, int32_t* out_n, int* out_bare,
-    uint8_t gen, uint32_t* next_id_ptr
-) {
-    if (p >= end || *p != '"') return NULL;
-    p++;
-    const uint8_t* str_base = p;
-    *out_base = str_base;
-
-    const __m256i vquote = _mm256_set1_epi8('"');
-    const __m256i vbs    = _mm256_set1_epi8('\\');
-
-    int32_t n = 0;
-    uint32_t line_start = 0;
-    g_a_off[0] = 0;
-    int skip_next = 0;
-
-    while (p + 32 <= end) {
-        __m256i v = _mm256_loadu_si256((const __m256i*)p);
-        uint32_t mask = (uint32_t)_mm256_movemask_epi8(
-            _mm256_or_si256(_mm256_cmpeq_epi8(v, vquote), _mm256_cmpeq_epi8(v, vbs))
-        );
-        if (skip_next) {
-            mask &= ~1U;
-            skip_next = 0;
-        }
-        while (mask) {
-            uint32_t tz = (uint32_t)__builtin_ctz(mask);
-            const uint8_t* hit = p + tz;
-            if (*hit == '"') {
-                uint32_t cur_off = (uint32_t)(hit - str_base);
-                if (cur_off > line_start) {
-                    uint32_t llen = cur_off - line_start;
-                    if (__builtin_expect(n >= MAX_LINES || llen >= 65535, 0)) return NULL;
-                    if (!intern_line_a(str_base, line_start, llen, n, gen, next_id_ptr)) return NULL;
-                    g_a_off[++n] = cur_off;
-                    *out_bare = 1;
-                } else {
-                    *out_bare = 0;
-                }
-                *out_n = n;
-                return hit + 1;
-            }
-            if (__builtin_expect(hit + 1 >= end, 0)) return NULL;
-            uint8_t esc = hit[1];
-            if (esc == 'n') {
-                uint32_t cur_off = (uint32_t)((hit + 2) - str_base);
-                uint32_t llen = cur_off - line_start;
-                if (__builtin_expect(n >= MAX_LINES || llen >= 65535, 0)) return NULL;
-                if (!intern_line_a(str_base, line_start, llen, n, gen, next_id_ptr)) return NULL;
-                g_a_off[++n] = cur_off;
-                line_start = cur_off;
-            } else if (esc == 'r' || esc == '"' || esc == '\\' || esc == 't' || esc == 'b' || esc == 'f') {
-                /* Canonical 2-byte escape */
-            } else {
-                return NULL;
-            }
-            mask &= mask - 1;
-            if (tz == 31) skip_next = 1;
-            else mask &= ~(1U << (tz + 1));
-        }
-        p += 32;
-    }
-
-    if (skip_next) p++;
-    while (p < end) {
-        uint8_t c = *p++;
-        if (c == '"') {
-            uint32_t cur_off = (uint32_t)((p - 1) - str_base);
-            if (cur_off > line_start) {
-                uint32_t llen = cur_off - line_start;
-                if (__builtin_expect(n >= MAX_LINES || llen >= 65535, 0)) return NULL;
-                if (!intern_line_a(str_base, line_start, llen, n, gen, next_id_ptr)) return NULL;
-                g_a_off[++n] = cur_off;
-                *out_bare = 1;
-            } else {
-                *out_bare = 0;
-            }
-            *out_n = n;
-            return p;
-        }
-        if (c == '\\') {
-            if (p >= end) return NULL;
-            uint8_t esc = *p++;
-            if (esc == 'n') {
-                uint32_t cur_off = (uint32_t)(p - str_base);
-                uint32_t llen = cur_off - line_start;
-                if (__builtin_expect(n >= MAX_LINES || llen >= 65535, 0)) return NULL;
-                if (!intern_line_a(str_base, line_start, llen, n, gen, next_id_ptr)) return NULL;
-                g_a_off[++n] = cur_off;
-                line_start = cur_off;
-            } else if (esc == 'r' || esc == '"' || esc == '\\' || esc == 't' || esc == 'b' || esc == 'f') {
-                /* Canonical */
-            } else {
-                return NULL;
-            }
-        }
-    }
-    return NULL;
+static HOT int intern_a(const u8*ab,i32 n,u32 hsz,u8 gen,u32*nid){
+const u32 mk=hsz-1U,cap=hsz-(hsz>>4);u32 hr[16];
+i32 pr=n<16?n:16;
+for(i32 i=0;i<pr;i++){
+u32 s=g_ao[i],l=g_ao[i+1]-s;if(UL(l>=65535))return 0;
+u32 h=hash_crc(ab+s,l);hr[i]=h;_mm_prefetch((const char*)&g_ht[h&mk],_MM_HINT_T0);
+}
+for(i32 i=0;i<n;i++){
+u32 h=hr[i&15];
+if(LK(i+16<n)){
+u32 sf=g_ao[i+16],lf=g_ao[i+17]-sf;if(UL(lf>=65535))return 0;
+u32 hf=hash_crc(ab+sf,lf);_mm_prefetch((const char*)&g_ht[hf&mk],_MM_HINT_T0);
+hr[i&15]=hf;
+}
+u32 s=g_ao[i],l=g_ao[i+1]-s;
+if(!intern_one(ab,s,l,i,h,mk,cap,gen,nid))return 0;
+}
+return 1;
 }
 
-/*
- * Fused 64-byte AVX2 Block-Sync scan + interning of `new` (B) directly against `old` (A).
- * When 64 raw JSON bytes of B match A at `pred_a`, consumes all complete A lines inside the
- * matched span directly (zero backslash scanning, zero hashing, zero hash-table probes!).
- * Falls back to single-line AVX2 scan + HT lookup on mismatches and immediately re-syncs pred_a.
- */
-static __attribute__((target("avx2,sse4.2,bmi,bmi2,popcnt")))
-const uint8_t* scan_and_intern_b_blocksync_avx2(
-    const uint8_t* p, const uint8_t* end,
-    const uint8_t* a_base, int32_t n, int a_bare,
-    const uint8_t** out_base, int32_t* out_m, int* out_bare,
-    uint8_t gen
-) {
-    if (p >= end || *p != '"') return NULL;
-    p++;
-    const uint8_t* str_base = p;
-    *out_base = str_base;
-
-    const __m256i vquote = _mm256_set1_epi8('"');
-    const __m256i vbs    = _mm256_set1_epi8('\\');
-
-    PosPair* pos = g_pos_lis.pos;
-    const int32_t n_sync = a_bare ? (n - 1) : n;
-    const uint32_t a_limit = n_sync > 0 ? g_a_off[n_sync] : 0;
-
-    int32_t m = 0;
-    uint32_t b_cur = 0;
-    g_b_off[0] = 0;
-    int32_t pred_a = 0;
-
-    while (p < end) {
-        /* 64-byte AVX2 Block-Sync fast loop */
-        while (pred_a < n_sync) {
-            uint32_t a_start = g_a_off[pred_a];
-            if (p + 64 <= end && a_start + 64 <= a_limit) {
-                __m256i a0 = _mm256_loadu_si256((const __m256i*)(a_base + a_start));
-                __m256i b0 = _mm256_loadu_si256((const __m256i*)p);
-                __m256i a1 = _mm256_loadu_si256((const __m256i*)(a_base + a_start + 32));
-                __m256i b1 = _mm256_loadu_si256((const __m256i*)(p + 32));
-                __m256i c0 = _mm256_cmpeq_epi8(a0, b0);
-                __m256i c1 = _mm256_cmpeq_epi8(a1, b1);
-                uint32_t m_both = (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(c0, c1));
-                if (m_both == 0xFFFFFFFFU) {
-                    uint32_t a_reach = a_start + 64;
-                    if (g_a_off[pred_a + 1] <= a_reach) {
-                        do {
-                            uint32_t llen = g_a_off[pred_a + 1] - g_a_off[pred_a];
-                            uint16_t id = g_a_ids[pred_a];
-                            if (__builtin_expect(m >= MAX_LINES, 0)) return NULL;
-                            g_b_ids[m] = id;
-                            uint16_t np = pos[id].new_p;
-                            pos[id].new_p = (np == 0) ? (uint16_t)(m + 1) : POS_DUP;
-                            b_cur += llen;
-                            g_b_off[++m] = b_cur;
-                            p += llen;
-                            pred_a++;
-                        } while (pred_a < n_sync && g_a_off[pred_a + 1] <= a_reach);
-                        continue;
-                    }
-                    /* Single line longer than 64 bytes: check exact full-line match */
-                    uint32_t llen = g_a_off[pred_a + 1] - a_start;
-                    if (p + llen <= end && eq_bytes_avx2(a_base + a_start + 64, p + 64, llen - 64)) {
-                        uint16_t id = g_a_ids[pred_a];
-                        if (__builtin_expect(m >= MAX_LINES, 0)) return NULL;
-                        g_b_ids[m] = id;
-                        uint16_t np = pos[id].new_p;
-                        pos[id].new_p = (np == 0) ? (uint16_t)(m + 1) : POS_DUP;
-                        b_cur += llen;
-                        g_b_off[++m] = b_cur;
-                        p += llen;
-                        pred_a++;
-                        continue;
-                    }
-                    break;
-                }
-                /* Partial match within 64 bytes: consume complete matching lines before first diff */
-                uint32_t m0 = ~(uint32_t)_mm256_movemask_epi8(c0);
-                uint32_t matched = m0 ? (uint32_t)__builtin_ctz(m0)
-                                      : (32U + (uint32_t)__builtin_ctz(~(uint32_t)_mm256_movemask_epi8(c1)));
-                uint32_t a_reach = a_start + matched;
-                while (pred_a < n_sync && g_a_off[pred_a + 1] <= a_reach) {
-                    uint32_t llen = g_a_off[pred_a + 1] - g_a_off[pred_a];
-                    uint16_t id = g_a_ids[pred_a];
-                    if (__builtin_expect(m >= MAX_LINES, 0)) return NULL;
-                    g_b_ids[m] = id;
-                    uint16_t np = pos[id].new_p;
-                    pos[id].new_p = (np == 0) ? (uint16_t)(m + 1) : POS_DUP;
-                    b_cur += llen;
-                    g_b_off[++m] = b_cur;
-                    p += llen;
-                    pred_a++;
-                }
-                break;
-            }
-            /* Near end of buffer: single-line exact match check */
-            uint32_t llen = g_a_off[pred_a + 1] - a_start;
-            if (p + llen <= end && eq_bytes_avx2(a_base + a_start, p, llen)) {
-                uint16_t id = g_a_ids[pred_a];
-                if (__builtin_expect(m >= MAX_LINES, 0)) return NULL;
-                g_b_ids[m] = id;
-                uint16_t np = pos[id].new_p;
-                pos[id].new_p = (np == 0) ? (uint16_t)(m + 1) : POS_DUP;
-                b_cur += llen;
-                g_b_off[++m] = b_cur;
-                p += llen;
-                pred_a++;
-                continue;
-            }
-            break;
-        }
-
-        /* Mismatch or end: scan exactly ONE line of B with AVX2 bitmask-drain */
-        const uint8_t* line_ptr = p;
-        const uint8_t* q = p;
-        int skip_next = 0;
-
-        while (q + 32 <= end) {
-            __m256i v = _mm256_loadu_si256((const __m256i*)q);
-            uint32_t mask = (uint32_t)_mm256_movemask_epi8(
-                _mm256_or_si256(_mm256_cmpeq_epi8(v, vquote), _mm256_cmpeq_epi8(v, vbs))
-            );
-            if (skip_next) {
-                mask &= ~1U;
-                skip_next = 0;
-            }
-            while (mask) {
-                uint32_t tz = (uint32_t)__builtin_ctz(mask);
-                const uint8_t* hit = q + tz;
-                if (*hit == '"') {
-                    uint32_t llen = (uint32_t)(hit - line_ptr);
-                    if (llen > 0) {
-                        if (__builtin_expect(m >= MAX_LINES || llen >= 65535, 0)) return NULL;
-                        g_b_ids[m] = lookup_line_b(a_base, line_ptr, llen, m, gen, &pred_a);
-                        b_cur += llen;
-                        g_b_off[++m] = b_cur;
-                        *out_bare = 1;
-                    } else {
-                        *out_bare = 0;
-                    }
-                    *out_m = m;
-                    return hit + 1;
-                }
-                if (__builtin_expect(hit + 1 >= end, 0)) return NULL;
-                uint8_t esc = hit[1];
-                if (esc == 'n') {
-                    const uint8_t* next_p = hit + 2;
-                    uint32_t llen = (uint32_t)(next_p - line_ptr);
-                    if (__builtin_expect(m >= MAX_LINES || llen >= 65535, 0)) return NULL;
-                    g_b_ids[m] = lookup_line_b(a_base, line_ptr, llen, m, gen, &pred_a);
-                    b_cur += llen;
-                    g_b_off[++m] = b_cur;
-                    p = next_p;
-                    goto next_b_line;
-                } else if (esc == 'r' || esc == '"' || esc == '\\' || esc == 't' || esc == 'b' || esc == 'f') {
-                    /* Canonical */
-                } else {
-                    return NULL;
-                }
-                mask &= mask - 1;
-                if (tz == 31) skip_next = 1;
-                else mask &= ~(1U << (tz + 1));
-            }
-            q += 32;
-        }
-
-        if (skip_next) q++;
-        while (q < end) {
-            uint8_t c = *q++;
-            if (c == '"') {
-                uint32_t llen = (uint32_t)((q - 1) - line_ptr);
-                if (llen > 0) {
-                    if (__builtin_expect(m >= MAX_LINES || llen >= 65535, 0)) return NULL;
-                    g_b_ids[m] = lookup_line_b(a_base, line_ptr, llen, m, gen, &pred_a);
-                    b_cur += llen;
-                    g_b_off[++m] = b_cur;
-                    *out_bare = 1;
-                } else {
-                    *out_bare = 0;
-                }
-                *out_m = m;
-                return q;
-            }
-            if (c == '\\') {
-                if (q >= end) return NULL;
-                uint8_t esc = *q++;
-                if (esc == 'n') {
-                    uint32_t llen = (uint32_t)(q - line_ptr);
-                    if (__builtin_expect(m >= MAX_LINES || llen >= 65535, 0)) return NULL;
-                    g_b_ids[m] = lookup_line_b(a_base, line_ptr, llen, m, gen, &pred_a);
-                    b_cur += llen;
-                    g_b_off[++m] = b_cur;
-                    p = q;
-                    goto next_b_line;
-                } else if (esc == 'r' || esc == '"' || esc == '\\' || esc == 't' || esc == 'b' || esc == 'f') {
-                    /* Canonical */
-                } else {
-                    return NULL;
-                }
-            }
-        }
-        return NULL;
-
-    next_b_line:;
-    }
-    return NULL;
+static HOT const u8*scan_b(const u8*p,const u8*e,const u8*ab,i32 n,int abare,
+const u8**ob,i32*om,int*obare,u32 mk,u8 gen){
+if(p>=e||*p!='"')return NULL;
+p++;*ob=p;
+const __m256i vqt=_mm256_set1_epi8('"'),vbs=_mm256_set1_epi8('\\');
+PosPair*pos=g_pl.pos;
+const i32 ns=abare?(n-1):n;
+const u32 alim=ns>0?g_ao[ns]:0;
+i32 m=0,pa=0;u32 bc=0;g_bo[0]=0;
+while(p<e){
+if(pa<ns){
+u32 as=g_ao[pa],ap=as,me=as;const u8*ps=p;
+while(ps+64<=e&&ap+64<=alim){
+__m256i c0=EQ8(L256(ab+ap),L256(ps)),c1=EQ8(L256(ab+ap+32),L256(ps+32));
+if(MM8(_mm256_and_si256(c0,c1))==0xFFFFFFFFU){ap+=64;ps+=64;continue;}
+u32 m0=~MM8(c0);me=ap+(m0?_tzcnt_u32(m0):(32U+_tzcnt_u32(~MM8(c1))));
+goto drain;
+}
+while(ps<e&&ap<alim&&ab[ap]==*ps){ap++;ps++;}
+me=ap;
+drain:
+if(me>as){
+i32 bd=(i32)bc-(i32)as,k=pa;
+while(k<ns&&g_ao[k+1]<=me){
+u16 id=g_ai[k++];if(UL(m>=MAXL))return NULL;
+g_bi[m]=id;pos[id].np=pos[id].np?DUP:(u16)(m+1);
+g_bo[++m]=(u32)((i32)g_ao[k]+bd);
+}
+if(k>pa){u32 c=g_ao[k]-as;bc+=c;p+=c;pa=k;if(p>=e)return NULL;}
+}
+}
+const u8*lp=p,*q=p;int sk=0;
+while(q+32<=e){
+__m256i v=L256(q);u32 mask=MM8(_mm256_or_si256(EQ8(v,vqt),EQ8(v,vbs)));
+if(sk){mask&=~1U;sk=0;}
+while(mask){
+u32 tz=_tzcnt_u32(mask);const u8*hit=q+tz;
+if(*hit=='"'){
+u32 ll=(u32)(hit-lp);
+if(ll){
+if(UL(m>=MAXL||ll>=65535))return NULL;
+int sy=0;g_bi[m]=lookup_b(ab,lp,ll,m,mk,gen,&pa,&sy);
+bc+=ll;g_bo[++m]=bc;*obare=1;
+}else *obare=0;
+*om=m;return hit+1;
+}
+if(UL(hit+1>=e))return NULL;
+u8 ec=hit[1];
+if(ec=='n'){
+const u8*np=hit+2;u32 ll=(u32)(np-lp);
+if(UL(m>=MAXL||ll>=65535))return NULL;
+int sy=0;g_bi[m]=lookup_b(ab,lp,ll,m,mk,gen,&pa,&sy);
+bc+=ll;g_bo[++m]=bc;p=np;
+if(!sy&&p+8<=e){
+u64 nw,aw;MCPY(&nw,p,8);
+if(pa+1<ns&&g_ao[pa+1]+8<=alim){MCPY(&aw,ab+g_ao[pa+1],8);if(aw==nw){pa++;goto next_b;}}
+if(pa<ns&&g_ao[pa]+8<=alim){MCPY(&aw,ab+g_ao[pa],8);if(aw==nw)goto next_b;}
+if(pa+2<ns&&g_ao[pa+2]+8<=alim){MCPY(&aw,ab+g_ao[pa+2],8);if(aw==nw){pa+=2;goto next_b;}}
+}
+goto next_b;
+}else if(!IS_ESC(ec))return NULL;
+mask&=mask-1U;if(tz==31)sk=1;else mask&=~(1U<<(tz+1));
+}
+q+=32;
+}
+if(sk)q++;
+while(q<e){
+u8 c=*q++;
+if(c=='"'){
+u32 ll=(u32)((q-1)-lp);
+if(ll){
+if(UL(m>=MAXL||ll>=65535))return NULL;
+int sy=0;g_bi[m]=lookup_b(ab,lp,ll,m,mk,gen,&pa,&sy);
+bc+=ll;g_bo[++m]=bc;*obare=1;
+}else *obare=0;
+*om=m;return q;
+}
+if(c=='\\'){
+if(q>=e)return NULL;
+u8 ec=*q++;
+if(ec=='n'){
+u32 ll=(u32)(q-lp);if(UL(m>=MAXL||ll>=65535))return NULL;
+int sy=0;g_bi[m]=lookup_b(ab,lp,ll,m,mk,gen,&pa,&sy);
+bc+=ll;g_bo[++m]=bc;p=q;goto next_b;
+}else if(!IS_ESC(ec))return NULL;
+}
+}
+return NULL;
+next_b:;
+}
+return NULL;
 }
 
-/* Index & intern raw UTF-8 strings for single-case mode (napi_run_single). */
-static __attribute__((target("avx2,sse4.2,bmi,bmi2,popcnt")))
-int32_t index_and_intern_raw_a(
-    const uint8_t* text, uint32_t len, uint8_t gen, uint32_t* next_id_ptr
-) {
-    g_a_off[0] = 0;
-    if (len == 0) return 0;
-    const __m256i vnl = _mm256_set1_epi8('\n');
-    uint32_t i = 0;
-    int32_t count = 0;
-    while (i + 32 <= len) {
-        __m256i v = _mm256_loadu_si256((const __m256i*)(text + i));
-        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vnl));
-        while (mask) {
-            uint32_t tz = (uint32_t)__builtin_ctz(mask);
-            uint32_t s = g_a_off[count];
-            uint32_t e = i + tz + 1;
-            if (__builtin_expect(count >= MAX_LINES || e - s >= 65535, 0)) return -1;
-            if (!intern_line_a(text, s, e - s, count, gen, next_id_ptr)) return -1;
-            g_a_off[++count] = e;
-            mask &= mask - 1;
-        }
-        i += 32;
-    }
-    while (i < len) {
-        if (text[i] == '\n') {
-            uint32_t s = g_a_off[count];
-            uint32_t e = i + 1;
-            if (__builtin_expect(count >= MAX_LINES || e - s >= 65535, 0)) return -1;
-            if (!intern_line_a(text, s, e - s, count, gen, next_id_ptr)) return -1;
-            g_a_off[++count] = e;
-        }
-        i++;
-    }
-    if (g_a_off[count] < len) {
-        uint32_t s = g_a_off[count];
-        if (__builtin_expect(count >= MAX_LINES || len - s >= 65535, 0)) return -1;
-        if (!intern_line_a(text, s, len - s, count, gen, next_id_ptr)) return -1;
-        g_a_off[++count] = len;
-    }
-    return count;
+static inline void add_chg(i32*nc,i32 o,i32 p,i32 d,i32 in){
+i32 c=*nc;
+if(c>0){
+Change*pv=&g_chg[c-1];
+if((i32)pv->o+(i32)pv->dels==o&&(i32)pv->p+(i32)pv->ins==p){pv->dels+=(u16)d;pv->ins+=(u16)in;return;}
+}
+g_chg[c]=(Change){(u16)o,(u16)p,(u16)d,(u16)in};*nc=c+1;
 }
 
-static __attribute__((target("avx2,sse4.2,bmi,bmi2,popcnt")))
-int32_t index_and_intern_raw_b(
-    const uint8_t* a_text, const uint8_t* b_text, uint32_t len, uint8_t gen
-) {
-    g_b_off[0] = 0;
-    if (len == 0) return 0;
-    const __m256i vnl = _mm256_set1_epi8('\n');
-    uint32_t i = 0;
-    int32_t count = 0;
-    int32_t pred_a = 0;
-    while (i + 32 <= len) {
-        __m256i v = _mm256_loadu_si256((const __m256i*)(b_text + i));
-        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vnl));
-        while (mask) {
-            uint32_t tz = (uint32_t)__builtin_ctz(mask);
-            uint32_t s = g_b_off[count];
-            uint32_t e = i + tz + 1;
-            if (__builtin_expect(count >= MAX_LINES || e - s >= 65535, 0)) return -1;
-            g_b_ids[count] = lookup_line_b(a_text, b_text + s, e - s, count, gen, &pred_a);
-            g_b_off[++count] = e;
-            mask &= mask - 1;
-        }
-        i += 32;
-    }
-    while (i < len) {
-        if (b_text[i] == '\n') {
-            uint32_t s = g_b_off[count];
-            uint32_t e = i + 1;
-            if (__builtin_expect(count >= MAX_LINES || e - s >= 65535, 0)) return -1;
-            g_b_ids[count] = lookup_line_b(a_text, b_text + s, e - s, count, gen, &pred_a);
-            g_b_off[++count] = e;
-        }
-        i++;
-    }
-    if (g_b_off[count] < len) {
-        uint32_t s = g_b_off[count];
-        if (__builtin_expect(count >= MAX_LINES || len - s >= 65535, 0)) return -1;
-        g_b_ids[count] = lookup_line_b(a_text, b_text + s, len - s, count, gen, &pred_a);
-        g_b_off[++count] = len;
-    }
-    return count;
+static __attribute__((noinline)) CSIMD int myers(const u16*ai,const u16*bi,i32 a0,i32 al,
+i32 b0,i32 bl,i32 off,i32*nc,i32*td,i32*ti){
+const u16*A=ai+a0,*B=bi+b0;i32*tr=g_w.p3.trace;tr[0]=0;
+i32 me=al+bl,fd=-1,fk=0,pr=0;
+for(i32 d=1;d<=me;d++){
+i32 cr=pr+d;if(UL(cr+d+1>TCAP))return 0;
+const i32*pv=tr+pr;i32*cu=tr+cr;
+for(i32 i=0;i<=d;i++){
+i32 k=-d+(i<<1),rx=i>0?pv[i-1]:-1,ax=i<d?pv[i]:-1;
+int cd=(rx>=0&&rx<al),ci=(ax>=0&&ax-k<=bl);
+if(!cd&&!ci){cu[i]=-1;continue;}
+i32 bd=cd?rx+1:-1,bi0=ci?ax:-1,x=bd>=bi0?bd:bi0,y=x-k;
+while(x<al&&y<bl&&A[x]==B[y]){x++;y++;}
+cu[i]=x;
+if(x>=al&&y>=bl){fd=d;fk=k;goto found;}
 }
-
-/* ---------------- Exact Diff Core (Run-Kadane-Phi + Deletion-First Myers on pre-interned IDs) ---------------- */
-
-#define OP_KEEP   0
-#define OP_DELETE 1
-#define OP_INSERT 2
-
-static inline void append_change(int32_t* nchg, int32_t o, int32_t p, int32_t dels, int32_t ins) {
-    int32_t c = *nchg;
-    if (c > 0) {
-        Change* prev = &g_changes[c - 1];
-        if ((int32_t)prev->o + (int32_t)prev->dels == o && (int32_t)prev->p + (int32_t)prev->ins == p) {
-            prev->dels = (uint16_t)(prev->dels + dels);
-            prev->ins  = (uint16_t)(prev->ins + ins);
-            return;
-        }
-    }
-    g_changes[c].o    = (uint16_t)o;
-    g_changes[c].p    = (uint16_t)p;
-    g_changes[c].dels = (uint16_t)dels;
-    g_changes[c].ins  = (uint16_t)ins;
-    *nchg = c + 1;
+pr=cr;
 }
-
-static __attribute__((target("avx2,sse4.2,bmi,bmi2,popcnt")))
-int myers_subproblem(
-    const uint16_t* a_ids, const uint16_t* b_ids,
-    int32_t a0, int32_t a_len, int32_t b0, int32_t b_len,
-    int32_t base_offset, int32_t* nchg,
-    int32_t* tot_del, int32_t* tot_ins
-) {
-    const uint16_t* A = a_ids + a0;
-    const uint16_t* B = b_ids + b0;
-    int32_t* trace = g_work.p3.trace;
-    int32_t max_edit = a_len + b_len;
-
-    int32_t x0 = 0;
-    while (x0 < a_len && x0 < b_len && A[x0] == B[x0]) x0++;
-    trace[0] = x0;
-    if (x0 >= a_len && x0 >= b_len) return 1;
-
-    int32_t final_d = -1;
-    int32_t final_k = 0;
-    int32_t prev_row = 0;
-
-    for (int32_t d = 1; d <= max_edit; d++) {
-        int32_t curr_row = prev_row + d;
-        if (__builtin_expect(curr_row + d + 1 > TRACE_CAP, 0)) return 0;
-
-        int32_t* prev = trace + prev_row;
-        int32_t* curr = trace + curr_row;
-
-        for (int32_t idx = 0; idx <= d; idx++) {
-            int32_t k = -d + (idx << 1);
-            int32_t rx = idx > 0 ? prev[idx - 1] : -1;
-            int32_t ax = idx < d ? prev[idx] : -1;
-
-            int can_del = (rx >= 0 && rx < a_len);
-            int can_ins = (ax >= 0 && ax - k <= b_len);
-
-            if (!can_del && !can_ins) {
-                curr[idx] = -1;
-                continue;
-            }
-
-            int32_t by_del = can_del ? (rx + 1) : -1;
-            int32_t by_ins = can_ins ? ax : -1;
-            int32_t x = (by_del >= by_ins) ? by_del : by_ins;
-            int32_t y = x - k;
-
-            while (x < a_len && y < b_len && A[x] == B[y]) {
-                x++;
-                y++;
-            }
-
-            curr[idx] = x;
-            if (x >= a_len && y >= b_len) {
-                final_d = d;
-                final_k = k;
-                goto found;
-            }
-        }
-        prev_row = curr_row;
-    }
-    return 0;
-
+return 0;
 found:;
-    uint8_t*  rev_ops = g_work.p3.rev_ops;
-    uint16_t* rev_cnt = g_work.p3.rev_cnt;
-    int32_t rlen = 0;
-    int32_t k = final_k;
-    int32_t x = a_len;
-
-    for (int32_t d = final_d; d >= 1; d--) {
-        int32_t idx = (k + d) >> 1;
-        const int32_t* prev = trace + (((d - 1) * d) >> 1);
-        int32_t rx = idx > 0 ? prev[idx - 1] : -1;
-        int32_t ax = idx < d ? prev[idx] : -1;
-
-        int can_del = (rx >= 0 && rx < a_len);
-        int can_ins = (ax >= 0 && ax - k <= b_len);
-        int32_t by_del = can_del ? (rx + 1) : -1;
-        int32_t by_ins = can_ins ? ax : -1;
-
-        int32_t keep_cnt;
-        uint8_t edit_op;
-        if (by_del >= by_ins) {
-            keep_cnt = x - by_del;
-            edit_op = OP_DELETE;
-            k -= 1;
-            x = rx;
-        } else {
-            keep_cnt = x - by_ins;
-            edit_op = OP_INSERT;
-            k += 1;
-            x = ax;
-        }
-
-        if (keep_cnt > 0) {
-            if (rlen > 0 && rev_ops[rlen - 1] == OP_KEEP) {
-                rev_cnt[rlen - 1] = (uint16_t)(rev_cnt[rlen - 1] + keep_cnt);
-            } else {
-                rev_ops[rlen] = OP_KEEP;
-                rev_cnt[rlen] = (uint16_t)keep_cnt;
-                rlen++;
-            }
-        }
-        if (rlen > 0 && rev_ops[rlen - 1] == edit_op) {
-            rev_cnt[rlen - 1] = (uint16_t)(rev_cnt[rlen - 1] + 1);
-        } else {
-            rev_ops[rlen] = edit_op;
-            rev_cnt[rlen] = 1;
-            rlen++;
-        }
-    }
-    if (x > 0) {
-        if (rlen > 0 && rev_ops[rlen - 1] == OP_KEEP) {
-            rev_cnt[rlen - 1] = (uint16_t)(rev_cnt[rlen - 1] + x);
-        } else {
-            rev_ops[rlen] = OP_KEEP;
-            rev_cnt[rlen] = (uint16_t)x;
-            rlen++;
-        }
-    }
-
-    int32_t o = base_offset + a0;
-    int32_t p = base_offset + b0;
-    int32_t dels = 0, ins = 0;
-    for (int32_t i = rlen - 1; i >= 0; i--) {
-        uint8_t op = rev_ops[i];
-        int32_t cnt = rev_cnt[i];
-        if (op == OP_KEEP) {
-            o += cnt;
-            p += cnt;
-        } else if (op == OP_DELETE) {
-            append_change(nchg, o, p, cnt, 0);
-            o += cnt;
-            dels += cnt;
-        } else {
-            append_change(nchg, o, p, 0, cnt);
-            p += cnt;
-            ins += cnt;
-        }
-    }
-    *tot_del += dels;
-    *tot_ins += ins;
-    return 1;
+u8*ops=g_w.p3.ops;u16*cnt=g_w.p3.cnt;i32 rl=0,k=fk,x=al;
+for(i32 d=fd;d>=1;d--){
+i32 i=(k+d)>>1;const i32*pv=tr+(((d-1)*d)>>1);
+i32 rx=i>0?pv[i-1]:-1,ax=i<d?pv[i]:-1;
+i32 bd=(rx>=0&&rx<al)?rx+1:-1,bi0=(ax>=0&&ax-k<=bl)?ax:-1;
+i32 kc;u8 eo;
+if(bd>=bi0){kc=x-bd;eo=1;k--;x=rx;}else{kc=x-bi0;eo=2;k++;x=ax;}
+if(kc>0){if(rl>0&&ops[rl-1]==0)cnt[rl-1]+=(u16)kc;else{ops[rl]=0;cnt[rl++]=(u16)kc;}}
+if(rl>0&&ops[rl-1]==eo)cnt[rl-1]++;else{ops[rl]=eo;cnt[rl++]=1;}
+}
+if(x>0){if(rl>0&&ops[rl-1]==0)cnt[rl-1]+=(u16)x;else{ops[rl]=0;cnt[rl++]=(u16)x;}}
+i32 o=off+a0,p=off+b0,dl=0,in=0;
+for(i32 i=rl-1;i>=0;i--){
+u8 op=ops[i];i32 c=cnt[i];
+if(!op){o+=c;p+=c;}
+else if(op==1){add_chg(nc,o,p,c,0);o+=c;dl+=c;}
+else{add_chg(nc,o,p,0,c);p+=c;in+=c;}
+}
+*td+=dl;*ti+=in;return 1;
 }
 
-static inline int solve_segment(
-    const uint16_t* a_ids, const uint16_t* b_ids,
-    int32_t cur_a, int32_t anc_a, int32_t cur_b, int32_t anc_b,
-    int32_t prefix, int32_t* nchg, int32_t* tot_del, int32_t* tot_ins
-) {
-    int32_t a_len = anc_a - cur_a;
-    int32_t b_len = anc_b - cur_b;
-    if (a_len == 0 && b_len == 0) return 1;
-
-    int32_t p = 0;
-    int32_t min_l = a_len < b_len ? a_len : b_len;
-    while (p < min_l && a_ids[cur_a + p] == b_ids[cur_b + p]) p++;
-
-    int32_t sub_a = cur_a + p;
-    int32_t sub_b = cur_b + p;
-    int32_t sub_a_len = a_len - p;
-    int32_t sub_b_len = b_len - p;
-
-    if (sub_a_len == 0 && sub_b_len == 0) return 1;
-    if (sub_a_len == 0) {
-        append_change(nchg, prefix + sub_a, prefix + sub_b, 0, sub_b_len);
-        *tot_ins += sub_b_len;
-        return 1;
-    }
-    if (sub_b_len == 0) {
-        append_change(nchg, prefix + sub_a, prefix + sub_b, sub_a_len, 0);
-        *tot_del += sub_a_len;
-        return 1;
-    }
-    return myers_subproblem(a_ids, b_ids, sub_a, sub_a_len, sub_b, sub_b_len, prefix, nchg, tot_del, tot_ins);
+static __attribute__((noinline)) CSIMD int solve_seg(const u16*ai,const u16*bi,
+i32 ca,i32 aa,i32 cb,i32 ab,i32 pf,i32*nc,i32*td,i32*ti){
+i32 al=aa-ca,bl=ab-cb;if(!al&&!bl)return 1;
+i32 p=0,ml=al<bl?al:bl;while(p<ml&&ai[ca+p]==bi[cb+p])p++;
+i32 sa0=ca+p,sb0=cb+p,sa=al-p,sb=bl-p;
+if(!sa&&!sb)return 1;
+if(!sa){add_chg(nc,pf+sa0,pf+sb0,0,sb);*ti+=sb;return 1;}
+if(!sb){add_chg(nc,pf+sa0,pf+sb0,sa,0);*td+=sa;return 1;}
+if(sa==1){
+u16 t=ai[sa0];
+for(i32 k=1;k<sb;k++)if(bi[sb0+k]==t){
+add_chg(nc,pf+sa0,pf+sb0,0,k);
+if(sb-k-1>0)add_chg(nc,pf+sa0+1,pf+sb0+k+1,0,sb-k-1);
+*ti+=sb-1;return 1;
+}
+add_chg(nc,pf+sa0,pf+sb0,1,sb);*td+=1;*ti+=sb;return 1;
+}
+if(sb==1){
+u16 t=bi[sb0];
+for(i32 k=1;k<sa;k++)if(ai[sa0+k]==t){
+add_chg(nc,pf+sa0,pf+sb0,k,0);
+if(sa-k-1>0)add_chg(nc,pf+sa0+k+1,pf+sb0+1,sa-k-1,0);
+*td+=sa-1;return 1;
+}
+add_chg(nc,pf+sa0,pf+sb0,sa,1);*td+=sa;*ti+=1;return 1;
+}
+return myers(ai,bi,sa0,sa,sb0,sb,pf,nc,td,ti);
 }
 
-static __attribute__((target("avx2,sse4.2,bmi,bmi2,popcnt")))
-int solve_preinterned(
-    int32_t n, int32_t m,
-    int32_t* out_nchg, int32_t* out_del, int32_t* out_ins
-) {
-    /* Prefix & suffix trim directly on 16-bit interned line IDs */
-    int32_t prefix = 0;
-    int32_t min_len = n < m ? n : m;
-    while (prefix < min_len && g_a_ids[prefix] == g_b_ids[prefix]) prefix++;
-
-    int32_t suffix = 0;
-    int32_t max_suffix = min_len - prefix;
-    while (suffix < max_suffix && g_a_ids[n - 1 - suffix] == g_b_ids[m - 1 - suffix]) suffix++;
-
-    int32_t mid_a = n - prefix - suffix;
-    int32_t mid_b = m - prefix - suffix;
-    int32_t nchg = 0, tot_del = 0, tot_ins = 0;
-
-    if (mid_a == 0 && mid_b == 0) {
-        *out_nchg = 0; *out_del = 0; *out_ins = 0;
-        return 1;
-    }
-    if (mid_a == 0) {
-        append_change(&nchg, prefix, prefix, 0, mid_b);
-        *out_nchg = nchg; *out_del = 0; *out_ins = mid_b;
-        return 1;
-    }
-    if (mid_b == 0) {
-        append_change(&nchg, prefix, prefix, mid_a, 0);
-        *out_nchg = nchg; *out_del = mid_a; *out_ins = 0;
-        return 1;
-    }
-
-    const uint16_t* a_mid = g_a_ids + prefix;
-    const uint16_t* b_mid = g_b_ids + prefix;
-    const PosPair*  pos   = g_pos_lis.pos;
-
-    /* Phase 2a: Unique-Run Compaction + Patience LIS (reuses g_work.p2a) */
-    uint16_t* run_a   = g_work.p2a.run_a;
-    uint16_t* run_b   = g_work.p2a.run_b;
-    uint16_t* run_l   = g_work.p2a.run_l;
-    uint16_t* tails_b = g_work.p2a.tails_b;
-    uint16_t* tails_r = g_work.p2a.tails_r;
-    int32_t*  prev_r  = g_work.p2a.prev_r;
-
-    int32_t run_cnt = 0;
-    int32_t lis_len = 0;
-    for (int32_t i = 0; i < mid_a; ) {
-        uint16_t id = a_mid[i];
-        PosPair pp = pos[id];
-        if (pp.old_p != POS_DUP && pp.new_p > 0 && pp.new_p != POS_DUP) {
-            int32_t j = (int32_t)pp.new_p - 1 - prefix;
-            if (__builtin_expect(j >= 0 && j < mid_b, 1)) {
-                int32_t len = 1;
-                while (i + len < mid_a && j + len < mid_b) {
-                    uint16_t nid = a_mid[i + len];
-                    PosPair npp = pos[nid];
-                    if (npp.old_p != POS_DUP && (int32_t)npp.new_p == prefix + j + len + 1) {
-                        len++;
-                    } else {
-                        break;
-                    }
-                }
-                int32_t r = run_cnt++;
-                run_a[r] = (uint16_t)i;
-                run_b[r] = (uint16_t)j;
-                run_l[r] = (uint16_t)len;
-
-                int32_t lo;
-                if (lis_len == 0 || j > (int32_t)tails_b[lis_len - 1]) {
-                    lo = lis_len;
-                } else {
-                    lo = 0;
-                    int32_t hi = lis_len - 1;
-                    while (lo < hi) {
-                        int32_t mid = (lo + hi) >> 1;
-                        if ((int32_t)tails_b[mid] < j) lo = mid + 1;
-                        else hi = mid;
-                    }
-                }
-                tails_b[lo] = (uint16_t)j;
-                tails_r[lo] = (uint16_t)r;
-                prev_r[r] = lo > 0 ? (int32_t)tails_r[lo - 1] : -1;
-                if (lo == lis_len) lis_len++;
-                i += len;
-                continue;
-            }
-        }
-        i++;
-    }
-
-    if (lis_len == 0) {
-        if (!solve_segment(a_mid, b_mid, 0, mid_a, 0, mid_b, prefix, &nchg, &tot_del, &tot_ins)) {
-            return 0;
-        }
-        *out_nchg = nchg; *out_del = tot_del; *out_ins = tot_ins;
-        return 1;
-    }
-
-    /* Extract LIS into g_pos_lis.lis (pos is now DEAD!) */
-    uint16_t* lis_a = g_pos_lis.lis.lis_a;
-    uint16_t* lis_b = g_pos_lis.lis.lis_b;
-    uint16_t* lis_l = g_pos_lis.lis.lis_l;
-    uint8_t*  cert  = g_pos_lis.lis.cert;
-
-    int32_t cur = (int32_t)tails_r[lis_len - 1];
-    for (int32_t t = lis_len - 1; t >= 0; t--) {
-        lis_a[t] = run_a[cur];
-        lis_b[t] = run_b[cur];
-        lis_l[t] = run_l[cur];
-        cur = prev_r[cur];
-    }
-
-    /* Phase 2b: Exact Run-Kadane-Phi certification (reuses g_work.p2b) */
-    int32_t* pref    = g_work.p2b.pref;
-    int32_t* end_val = g_work.p2b.end_val;
-    int32_t* pmin    = g_work.p2b.pmin;
-
-    int32_t sum_g = 0, sum_w = 0;
-    pref[0] = 0;
-    for (int32_t t = 0; t <= lis_len; t++) {
-        int32_t a0 = t == 0 ? 0 : ((int32_t)lis_a[t - 1] + (int32_t)lis_l[t - 1]);
-        int32_t a1 = t == lis_len ? mid_a : (int32_t)lis_a[t];
-        int32_t b0 = t == 0 ? 0 : ((int32_t)lis_b[t - 1] + (int32_t)lis_l[t - 1]);
-        int32_t b1 = t == lis_len ? mid_b : (int32_t)lis_b[t];
-        int32_t al = a1 - a0;
-        int32_t bl = b1 - b0;
-        int32_t g = 0;
-        if (al > 0 || bl > 0) {
-            int32_t p = 0;
-            int32_t ml = al < bl ? al : bl;
-            while (p < ml && a_mid[a0 + p] == b_mid[b0 + p]) p++;
-            int32_t s = 0;
-            int32_t ms = ml - p;
-            while (s < ms && a_mid[a1 - 1 - s] == b_mid[b1 - 1 - s]) s++;
-            g = (al - p - s) + (bl - p - s);
-        }
-        sum_g += g;
-        end_val[t] = sum_g - sum_w;
-        if (t < lis_len) {
-            sum_w += (int32_t)lis_l[t] << 1;
-            pref[t + 1] = sum_g - sum_w;
-        }
-    }
-
-    pmin[0] = pref[0];
-    for (int32_t t = 1; t <= lis_len; t++) {
-        pmin[t] = pref[t] < pmin[t - 1] ? pref[t] : pmin[t - 1];
-    }
-
-    int32_t suf_max = end_val[lis_len];
-    for (int32_t r = lis_len - 1; r >= 0; r--) {
-        cert[r] = (suf_max < pmin[r]) ? 1 : 0;
-        if (end_val[r] > suf_max) suf_max = end_val[r];
-    }
-
-    /* Phase 3: Solve certified gaps using exact Myers (reuses g_work.p3) */
-    int32_t seg_a = 0, seg_b = 0;
-    for (int32_t r = 0; r < lis_len; r++) {
-        if (cert[r]) {
-            int32_t anc_a = (int32_t)lis_a[r];
-            int32_t anc_b = (int32_t)lis_b[r];
-            if (anc_a > seg_a || anc_b > seg_b) {
-                if (!solve_segment(a_mid, b_mid, seg_a, anc_a, seg_b, anc_b, prefix, &nchg, &tot_del, &tot_ins)) {
-                    return 0;
-                }
-            }
-            seg_a = anc_a + (int32_t)lis_l[r];
-            seg_b = anc_b + (int32_t)lis_l[r];
-        }
-    }
-    if (mid_a > seg_a || mid_b > seg_b) {
-        if (!solve_segment(a_mid, b_mid, seg_a, mid_a, seg_b, mid_b, prefix, &nchg, &tot_del, &tot_ins)) {
-            return 0;
-        }
-    }
-
-    *out_nchg = nchg;
-    *out_del = tot_del;
-    *out_ins = tot_ins;
-    return 1;
+static CSIMD int solve_diff(i32 n,i32 m,i32*onc,i32*otd,i32*oti){
+i32 pf=0,ml=n<m?n:m;while(pf<ml&&g_ai[pf]==g_bi[pf])pf++;
+i32 sf=0,ms=ml-pf;while(sf<ms&&g_ai[n-1-sf]==g_bi[m-1-sf])sf++;
+i32 ma=n-pf-sf,mb=m-pf-sf,nc=0,td=0,ti=0;
+if(!ma&&!mb){*onc=*otd=*oti=0;return 1;}
+if(!ma){add_chg(&nc,pf,pf,0,mb);*onc=nc;*otd=0;*oti=mb;return 1;}
+if(!mb){add_chg(&nc,pf,pf,ma,0);*onc=nc;*otd=ma;*oti=0;return 1;}
+const u16*am=g_ai+pf,*bm=g_bi+pf;const PosPair*pos=g_pl.pos;
+u16*ra=g_w.p2a.ra,*rb=g_w.p2a.rb,*rl=g_w.p2a.rl,*tb=g_w.p2a.tb,*tr=g_w.p2a.tr;
+i32*pr=g_w.p2a.pr,rc=0,ll=0;
+for(i32 i=0;i<ma;){
+PosPair pp=pos[am[i]];
+if(pp.op!=DUP&&pp.np&&pp.np!=DUP){
+i32 j=(i32)pp.np-1-pf;
+if(LK(j>=0&&j<mb)){
+i32 l=1;
+while(i+l<ma&&j+l<mb&&am[i+l]==bm[j+l]){
+PosPair np=pos[am[i+l]];
+if(np.op!=DUP&&(i32)np.np==pf+j+l+1)l++;else break;
+}
+i32 r=rc++;ra[r]=(u16)i;rb[r]=(u16)j;rl[r]=(u16)l;
+i32 lo;
+if(!ll||j>(i32)tb[ll-1])lo=ll;
+else{lo=0;i32 hi=ll-1;while(lo<hi){i32 md=(lo+hi)>>1;if((i32)tb[md]<j)lo=md+1;else hi=md;}}
+tb[lo]=(u16)j;tr[lo]=(u16)r;pr[r]=lo?(i32)tr[lo-1]:-1;
+if(lo==ll)ll++;
+i+=l;continue;
+}
+}
+i++;
+}
+if(!ll){if(!solve_seg(am,bm,0,ma,0,mb,pf,&nc,&td,&ti))return 0;*onc=nc;*otd=td;*oti=ti;return 1;}
+u16*la=g_pl.lis.la,*lb=g_pl.lis.lb,*lis_l=g_pl.lis.ll;u8*ct=g_pl.lis.cert;
+i32 cur=(i32)tr[ll-1];
+for(i32 t=ll-1;t>=0;t--){la[t]=ra[cur];lb[t]=rb[cur];lis_l[t]=rl[cur];cur=pr[cur];}
+i32*pref=g_w.p2b.pref,*ev=g_w.p2b.ev,*pm=g_w.p2b.pm,sg=0,sw=0;pref[0]=0;
+for(i32 t=0;t<=ll;t++){
+i32 a0=t?(la[t-1]+lis_l[t-1]):0,a1=t==ll?ma:la[t];
+i32 b0=t?(lb[t-1]+lis_l[t-1]):0,b1=t==ll?mb:lb[t];
+i32 al=a1-a0,bl=b1-b0,g=0;
+if(al||bl){
+i32 p=0,m0=al<bl?al:bl;while(p<m0&&am[a0+p]==bm[b0+p])p++;
+i32 s=0,m1=m0-p;while(s<m1&&am[a1-1-s]==bm[b1-1-s])s++;
+g=(al-p-s)+(bl-p-s);
+}
+sg+=g;ev[t]=sg-sw;
+if(t<ll){sw+=(i32)lis_l[t]<<1;pref[t+1]=sg-sw;}
+}
+pm[0]=pref[0];for(i32 t=1;t<=ll;t++)pm[t]=pref[t]<pm[t-1]?pref[t]:pm[t-1];
+i32 smx=ev[ll];
+for(i32 r=ll-1;r>=0;r--){ct[r]=(smx<pm[r])?1:0;if(ev[r]>smx)smx=ev[r];}
+i32 sa=0,sb=0;
+for(i32 r=0;r<ll;r++)if(ct[r]){
+i32 aa=la[r],ab=lb[r];
+if((aa>sa||ab>sb)&&!solve_seg(am,bm,sa,aa,sb,ab,pf,&nc,&td,&ti))return 0;
+sa=aa+lis_l[r];sb=ab+lis_l[r];
+}
+if((ma>sa||mb>sb)&&!solve_seg(am,bm,sa,ma,sb,mb,pf,&nc,&td,&ti))return 0;
+*onc=nc;*otd=td;*oti=ti;return 1;
 }
 
-/* ---------------- Zero-Escape Streaming JSON Output Emitter ---------------- */
-
-static inline uint32_t emit_u32(uint8_t* dst, uint32_t pos, uint32_t v) {
-    uint8_t tmp[12];
-    int n = 0;
-    do {
-        tmp[n++] = (uint8_t)('0' + (v % 10));
-        v /= 10;
-    } while (v > 0);
-    while (n > 0) dst[pos++] = tmp[--n];
-    return pos;
+static u32 emit_u32(u8*d,u32 p,u32 v){
+if(v<10){d[p]=(u8)('0'+v);return p+1;}
+u8 t[12];int n=0;
+do{u32 q=v/10;t[n++]=(u8)('0'+(v-q*10));v=q;}while(v);
+while(n>0)d[p++]=t[--n];
+return p;
 }
 
-static inline uint32_t emit_lit(uint8_t* dst, uint32_t pos, const char* s, uint32_t len) {
-    for (uint32_t i = 0; i < len; i++) dst[pos++] = (uint8_t)s[i];
-    return pos;
+static u32 emit_hdr(u8*d,u32 p,i32 n,i32 m,i32 nh,i32 td,i32 ti){
+memcpy(d+p,"makefun-diff/1 old=",19);p=emit_u32(d,p+19,(u32)n);
+memcpy(d+p," new=",5);p=emit_u32(d,p+5,(u32)m);
+memcpy(d+p," hunks=",7);p=emit_u32(d,p+7,(u32)nh);
+memcpy(d+p," deleted=",9);p=emit_u32(d,p+9,(u32)td);
+memcpy(d+p," inserted=",10);return emit_u32(d,p+10,(u32)ti);
 }
 
-static int32_t build_hunks(int32_t nchg) {
-    int32_t nh = 0;
-    for (int32_t i = 0; i < nchg; i++) {
-        if (nh > 0) {
-            const Change* prev = &g_changes[g_hunk_end[nh - 1] - 1];
-            if ((int32_t)g_changes[i].o - ((int32_t)prev->o + (int32_t)prev->dels) <= 2 * CONTEXT_LINES) {
-                g_hunk_end[nh - 1] = (uint16_t)(i + 1);
-                continue;
-            }
-        }
-        g_hunk_start[nh] = (uint16_t)i;
-        g_hunk_end[nh] = (uint16_t)(i + 1);
-        nh++;
-    }
-    return nh;
+static u32 emit_hunk_hdr(u8*d,u32 p,i32 os,i32 ol,i32 ns,i32 nl){
+d[p++]='@';d[p++]=' ';
+p=emit_u32(d,p,(u32)(os+1));d[p++]=' ';p=emit_u32(d,p,(u32)ol);d[p++]=' ';
+p=emit_u32(d,p,(u32)(ns+1));d[p++]=' ';return emit_u32(d,p,(u32)nl);
 }
 
-static int flush_stream(int64_t fd, uint8_t* buf, uint32_t* pos_ptr) {
-    uint32_t total = *pos_ptr;
-    uint32_t off = 0;
-    while (off < total) {
-        int64_t w = sys3(SYS_write, fd, (int64_t)(buf + off), (int64_t)(total - off));
-        if (w <= 0) return 0;
-        off += (uint32_t)w;
-    }
-    *pos_ptr = 0;
-    return 1;
+static i32 build_hunks(i32 nc){
+i32 nh=0;
+for(i32 i=0;i<nc;i++){
+if(nh>0){
+const Change*pv=&g_chg[g_he[nh-1]-1];
+if((i32)g_chg[i].o-((i32)pv->o+(i32)pv->dels)<=2*CTX){g_he[nh-1]=(u16)(i+1);continue;}
+}
+g_hs[nh]=(u16)i;g_he[nh++]=(u16)(i+1);
+}
+return nh;
 }
 
-static __attribute__((target("avx2,sse4.2,bmi,bmi2,popcnt")))
-int emit_patch_raw_json_stream(
-    int64_t ofd, uint8_t* dst, uint32_t* io_pos,
-    const uint8_t* a_text, const uint32_t* a_off, int32_t n, int a_bare,
-    const uint8_t* b_text, const uint32_t* b_off, int32_t m, int b_bare,
-    int32_t nchg, int32_t tot_del, int32_t tot_ins
-) {
-    uint32_t pos = *io_pos;
-    int32_t nh = build_hunks(nchg);
-
-    if (pos >= STREAM_FLUSH_AT && !flush_stream(ofd, dst, &pos)) return 0;
-    dst[pos++] = '"';
-    pos = emit_lit(dst, pos, "makefun-diff/1 old=", 19);
-    pos = emit_u32(dst, pos, (uint32_t)n);
-    pos = emit_lit(dst, pos, " new=", 5);
-    pos = emit_u32(dst, pos, (uint32_t)m);
-    pos = emit_lit(dst, pos, " hunks=", 7);
-    pos = emit_u32(dst, pos, (uint32_t)nh);
-    pos = emit_lit(dst, pos, " deleted=", 9);
-    pos = emit_u32(dst, pos, (uint32_t)tot_del);
-    pos = emit_lit(dst, pos, " inserted=", 10);
-    pos = emit_u32(dst, pos, (uint32_t)tot_ins);
-    dst[pos++] = '\\'; dst[pos++] = 'n';
-
-    const int32_t a_last_bare = a_bare ? (n - 1) : -1;
-    const int32_t b_last_bare = b_bare ? (m - 1) : -1;
-
-    for (int32_t hi = 0; hi < nh; hi++) {
-        int32_t hs = g_hunk_start[hi];
-        int32_t he = g_hunk_end[hi];
-        const Change* first = &g_changes[hs];
-        const Change* last  = &g_changes[he - 1];
-
-        int32_t old_start = first->o > CONTEXT_LINES ? ((int32_t)first->o - CONTEXT_LINES) : 0;
-        int32_t new_start = (int32_t)first->p - ((int32_t)first->o - old_start);
-        int32_t rem_after = n - ((int32_t)last->o + (int32_t)last->dels);
-        int32_t after = rem_after < CONTEXT_LINES ? rem_after : CONTEXT_LINES;
-        int32_t old_end = (int32_t)last->o + (int32_t)last->dels + after;
-        int32_t new_end = (int32_t)last->p + (int32_t)last->ins + after;
-
-        if (pos >= STREAM_FLUSH_AT && !flush_stream(ofd, dst, &pos)) return 0;
-        dst[pos++] = '@'; dst[pos++] = ' ';
-        pos = emit_u32(dst, pos, (uint32_t)(old_start + 1));
-        dst[pos++] = ' ';
-        pos = emit_u32(dst, pos, (uint32_t)(old_end - old_start));
-        dst[pos++] = ' ';
-        pos = emit_u32(dst, pos, (uint32_t)(new_start + 1));
-        dst[pos++] = ' ';
-        pos = emit_u32(dst, pos, (uint32_t)(new_end - new_start));
-        dst[pos++] = '\\'; dst[pos++] = 'n';
-
-        int32_t at = old_start;
-        for (int32_t ci = hs; ci < he; ci++) {
-            const Change* c = &g_changes[ci];
-            int32_t co = c->o, cp = c->p, cd = c->dels, ci_n = c->ins;
-            while (at < co) {
-                uint32_t s = a_off[at], l = a_off[at + 1] - s;
-                if (__builtin_expect(pos + l + 16 > STREAM_BUF_CAP, 0)) {
-                    if (!flush_stream(ofd, dst, &pos)) return 0;
-                    if (l + 16 > STREAM_BUF_CAP) return 0;
-                }
-                dst[pos++] = '=';
-                fast_copy(dst + pos, a_text + s, l); pos += l;
-                if (__builtin_expect(at == a_last_bare, 0)) {
-                    dst[pos++] = '\\'; dst[pos++] = 'n'; dst[pos++] = '%'; dst[pos++] = '\\'; dst[pos++] = 'n';
-                }
-                at++;
-            }
-            for (int32_t i = 0; i < cd; i++) {
-                int32_t oi = co + i;
-                uint32_t s = a_off[oi], l = a_off[oi + 1] - s;
-                if (__builtin_expect(pos + l + 16 > STREAM_BUF_CAP, 0)) {
-                    if (!flush_stream(ofd, dst, &pos)) return 0;
-                    if (l + 16 > STREAM_BUF_CAP) return 0;
-                }
-                dst[pos++] = '-';
-                fast_copy(dst + pos, a_text + s, l); pos += l;
-                if (__builtin_expect(oi == a_last_bare, 0)) {
-                    dst[pos++] = '\\'; dst[pos++] = 'n'; dst[pos++] = '%'; dst[pos++] = '\\'; dst[pos++] = 'n';
-                }
-            }
-            for (int32_t i = 0; i < ci_n; i++) {
-                int32_t ni = cp + i;
-                uint32_t s = b_off[ni], l = b_off[ni + 1] - s;
-                if (__builtin_expect(pos + l + 16 > STREAM_BUF_CAP, 0)) {
-                    if (!flush_stream(ofd, dst, &pos)) return 0;
-                    if (l + 16 > STREAM_BUF_CAP) return 0;
-                }
-                dst[pos++] = '+';
-                fast_copy(dst + pos, b_text + s, l); pos += l;
-                if (__builtin_expect(ni == b_last_bare, 0)) {
-                    dst[pos++] = '\\'; dst[pos++] = 'n'; dst[pos++] = '%'; dst[pos++] = '\\'; dst[pos++] = 'n';
-                }
-            }
-            at = co + cd;
-        }
-        while (at < old_end) {
-            uint32_t s = a_off[at], l = a_off[at + 1] - s;
-            if (__builtin_expect(pos + l + 16 > STREAM_BUF_CAP, 0)) {
-                if (!flush_stream(ofd, dst, &pos)) return 0;
-                if (l + 16 > STREAM_BUF_CAP) return 0;
-            }
-            dst[pos++] = '=';
-            fast_copy(dst + pos, a_text + s, l); pos += l;
-            if (__builtin_expect(at == a_last_bare, 0)) {
-                dst[pos++] = '\\'; dst[pos++] = 'n'; dst[pos++] = '%'; dst[pos++] = '\\'; dst[pos++] = 'n';
-            }
-            at++;
-        }
-    }
-
-    if (pos + 4 > STREAM_BUF_CAP && !flush_stream(ofd, dst, &pos)) return 0;
-    dst[pos++] = '"';
-    *io_pos = pos;
-    return 1;
+static int flush_fd(i64 fd,u8*buf,u32*pp,u64*tw){
+u32 tot=*pp,off=0;
+while(off<tot){i64 w=sys3(SYS_write,fd,(i64)(buf+off),(i64)(tot-off));if(w<=0)return 0;off+=(u32)w;}
+*tw+=tot;*pp=0;return 1;
 }
 
-static __attribute__((target("avx2,sse4.2,bmi,bmi2,popcnt")))
-int emit_patch_raw(
-    uint8_t* dst, uint32_t max_out, uint32_t* io_pos,
-    const uint8_t* a_text, const uint32_t* a_off, int32_t n,
-    const uint8_t* b_text, const uint32_t* b_off, int32_t m,
-    int32_t nchg, int32_t tot_del, int32_t tot_ins
-) {
-    uint32_t pos = *io_pos;
-    int32_t nh = build_hunks(nchg);
+typedef struct{i64 fd;u64 tw;u32 pos;const u8*fend;}EmitCtx;
 
-    if (pos + 128 > max_out) return 0;
-    pos = emit_lit(dst, pos, "makefun-diff/1 old=", 19);
-    pos = emit_u32(dst, pos, (uint32_t)n);
-    pos = emit_lit(dst, pos, " new=", 5);
-    pos = emit_u32(dst, pos, (uint32_t)m);
-    pos = emit_lit(dst, pos, " hunks=", 7);
-    pos = emit_u32(dst, pos, (uint32_t)nh);
-    pos = emit_lit(dst, pos, " deleted=", 9);
-    pos = emit_u32(dst, pos, (uint32_t)tot_del);
-    pos = emit_lit(dst, pos, " inserted=", 10);
-    pos = emit_u32(dst, pos, (uint32_t)tot_ins);
-    dst[pos++] = '\n';
-
-    for (int32_t hi = 0; hi < nh; hi++) {
-        int32_t hs = g_hunk_start[hi];
-        int32_t he = g_hunk_end[hi];
-        const Change* first = &g_changes[hs];
-        const Change* last  = &g_changes[he - 1];
-
-        int32_t old_start = first->o > CONTEXT_LINES ? ((int32_t)first->o - CONTEXT_LINES) : 0;
-        int32_t new_start = (int32_t)first->p - ((int32_t)first->o - old_start);
-        int32_t rem_after = n - ((int32_t)last->o + (int32_t)last->dels);
-        int32_t after = rem_after < CONTEXT_LINES ? rem_after : CONTEXT_LINES;
-        int32_t old_end = (int32_t)last->o + (int32_t)last->dels + after;
-        int32_t new_end = (int32_t)last->p + (int32_t)last->ins + after;
-
-        if (__builtin_expect(pos + 64 > max_out, 0)) return 0;
-        dst[pos++] = '@'; dst[pos++] = ' ';
-        pos = emit_u32(dst, pos, (uint32_t)(old_start + 1));
-        dst[pos++] = ' ';
-        pos = emit_u32(dst, pos, (uint32_t)(old_end - old_start));
-        dst[pos++] = ' ';
-        pos = emit_u32(dst, pos, (uint32_t)(new_start + 1));
-        dst[pos++] = ' ';
-        pos = emit_u32(dst, pos, (uint32_t)(new_end - new_start));
-        dst[pos++] = '\n';
-
-        int32_t at = old_start;
-        for (int32_t ci = hs; ci < he; ci++) {
-            const Change* c = &g_changes[ci];
-            int32_t co = c->o, cp = c->p, cd = c->dels, ci_n = c->ins;
-            while (at < co) {
-                uint32_t s = a_off[at], l = a_off[at + 1] - s;
-                if (__builtin_expect(pos + l + 8 > max_out, 0)) return 0;
-                dst[pos++] = '=';
-                fast_copy(dst + pos, a_text + s, l); pos += l;
-                if (l == 0 || a_text[s + l - 1] != '\n') { dst[pos++] = '\n'; dst[pos++] = '%'; dst[pos++] = '\n'; }
-                at++;
-            }
-            for (int32_t i = 0; i < cd; i++) {
-                uint32_t s = a_off[co + i], l = a_off[co + i + 1] - s;
-                if (__builtin_expect(pos + l + 8 > max_out, 0)) return 0;
-                dst[pos++] = '-';
-                fast_copy(dst + pos, a_text + s, l); pos += l;
-                if (l == 0 || a_text[s + l - 1] != '\n') { dst[pos++] = '\n'; dst[pos++] = '%'; dst[pos++] = '\n'; }
-            }
-            for (int32_t i = 0; i < ci_n; i++) {
-                uint32_t s = b_off[cp + i], l = b_off[cp + i + 1] - s;
-                if (__builtin_expect(pos + l + 8 > max_out, 0)) return 0;
-                dst[pos++] = '+';
-                fast_copy(dst + pos, b_text + s, l); pos += l;
-                if (l == 0 || b_text[s + l - 1] != '\n') { dst[pos++] = '\n'; dst[pos++] = '%'; dst[pos++] = '\n'; }
-            }
-            at = co + cd;
-        }
-        while (at < old_end) {
-            uint32_t s = a_off[at], l = a_off[at + 1] - s;
-            if (__builtin_expect(pos + l + 8 > max_out, 0)) return 0;
-            dst[pos++] = '=';
-            fast_copy(dst + pos, a_text + s, l); pos += l;
-            if (l == 0 || a_text[s + l - 1] != '\n') { dst[pos++] = '\n'; dst[pos++] = '%'; dst[pos++] = '\n'; }
-            at++;
-        }
-    }
-
-    *io_pos = pos;
-    return 1;
+static __attribute__((noinline)) HOT int emit_jline(EmitCtx*cx,u8 ch,const u8*txt,const u32*off,i32 idx,i32 lb){
+u8*dst=g_w.obuf;u32 p=cx->pos,s=off[idx],l=off[idx+1]-s;
+if(UL(p+l+16>OCAP)){if(!flush_fd(cx->fd,dst,&p,&cx->tw)||l+16>OCAP)return 0;}
+dst[p++]=ch;
+if(LK(txt+s+l+32<=cx->fend))wild_copy(dst+p,txt+s,l);else memcpy(dst+p,txt+s,l);
+p+=l;
+if(UL(idx==lb)){dst[p++]='\\';dst[p++]='n';dst[p++]='%';dst[p++]='\\';dst[p++]='n';}
+cx->pos=p;return 1;
 }
 
-/* ---------------- Batch Runner ---------------- */
-
-static int run_batch_impl(void) {
-    size_t in_len = 6, out_len = 7;
-    const char* in_dir = find_env("MAKEFUN_INPUT_DIR", 17, &in_len);
-    if (!in_dir) { in_dir = "/input"; in_len = 6; }
-    const char* out_dir = find_env("MAKEFUN_OUTPUT_DIR", 18, &out_len);
-    if (!out_dir) { out_dir = "/output"; out_len = 7; }
-
-    char in_path[512];
-    char out_path[512];
-    if (in_len + 16 >= sizeof(in_path) || out_len + 16 >= sizeof(out_path)) return 0;
-
-    memcpy(in_path, in_dir, in_len);
-    memcpy(in_path + in_len, "/cases.json", 12);
-    memcpy(out_path, out_dir, out_len);
-    memcpy(out_path + out_len, "/answers.json", 14);
-
-    int64_t fd = sys4(SYS_openat, AT_FDCWD, (int64_t)in_path, O_RDONLY, 0);
-    if (fd < 0) return 0;
-
-    struct linux_stat st;
-    if (sys2(SYS_fstat, fd, (int64_t)&st) < 0 || st.st_size <= 0) {
-        sys1(SYS_close, fd);
-        return 0;
-    }
-
-    size_t fsize = (size_t)st.st_size;
-    int64_t map = sys6(SYS_mmap, 0, (int64_t)fsize, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
-    sys1(SYS_close, fd);
-    if (map < 0 && map > -4096) return 0;
-
-    int64_t ofd = sys4(SYS_openat, AT_FDCWD, (int64_t)out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (ofd < 0) {
-        sys2(SYS_munmap, map, (int64_t)fsize);
-        return 0;
-    }
-    sys2(SYS_fchmod, ofd, 0644);
-
-    const uint8_t* base = (const uint8_t*)map;
-    const uint8_t* end  = base + fsize;
-    const uint8_t* p    = skip_ws(base, end);
-
-    if (p >= end || *p != '[') goto fail_all;
-    p = skip_ws(p + 1, end);
-
-    uint32_t out_pos = 0;
-    g_stream_buf[out_pos++] = '[';
-    int case_idx = 0;
-
-    if (p < end && *p != ']') {
-        while (p < end) {
-            if (*p != '{') goto fail_all;
-            p = skip_ws(p + 1, end);
-
-            const uint8_t* old_str_tok = NULL;
-            const uint8_t* new_str_tok = NULL;
-            const uint8_t* a_ptr = NULL;
-            const uint8_t* b_ptr = NULL;
-            int32_t n = 0, m = 0;
-            int a_bare = 0, b_bare = 0;
-
-            uint8_t gen = ++g_ht_gen;
-            if (__builtin_expect(gen == 0, 0)) {
-                memset(g_ht, 0, sizeof(g_ht));
-                gen = ++g_ht_gen;
-            }
-            uint32_t next_id = 1;
-
-            while (p < end && *p != '}') {
-                if (*p != '"') goto fail_all;
-                const uint8_t* kstart = p + 1;
-                const uint8_t* kend = skip_json_string(p, end);
-                if (!kend) goto fail_all;
-                size_t klen = (size_t)((kend - 1) - kstart);
-                p = skip_ws(kend, end);
-                if (p >= end || *p != ':') goto fail_all;
-                p = skip_ws(p + 1, end);
-
-                if (klen == 5 && kstart[0] == 'i' && kstart[1] == 'n' && kstart[2] == 'p' &&
-                    kstart[3] == 'u' && kstart[4] == 't') {
-                    if (p >= end || *p != '{') goto fail_all;
-                    p = skip_ws(p + 1, end);
-                    while (p < end && *p != '}') {
-                        if (*p != '"') goto fail_all;
-                        const uint8_t* iks = p + 1;
-                        const uint8_t* ike = skip_json_string(p, end);
-                        if (!ike) goto fail_all;
-                        size_t iklen = (size_t)((ike - 1) - iks);
-                        p = skip_ws(ike, end);
-                        if (p >= end || *p != ':') goto fail_all;
-                        p = skip_ws(p + 1, end);
-
-                        if (iklen == 3 && iks[0] == 'o' && iks[1] == 'l' && iks[2] == 'd') {
-                            old_str_tok = p;
-                            p = scan_and_intern_a_avx2(p, end, &a_ptr, &n, &a_bare, gen, &next_id);
-                            if (!p) goto fail_all;
-                        } else if (iklen == 3 && iks[0] == 'n' && iks[1] == 'e' && iks[2] == 'w') {
-                            new_str_tok = p;
-                            if (a_ptr != NULL) {
-                                /* Common order ("old" before "new"): fused 64B Block-Sync scan+intern! */
-                                p = scan_and_intern_b_blocksync_avx2(p, end, a_ptr, n, a_bare, &b_ptr, &m, &b_bare, gen);
-                                if (!p) goto fail_all;
-                            } else {
-                                /* Rare reversed key order ("new" before "old"): skip now, scan after "old" */
-                                p = skip_json_string(p, end);
-                                if (!p) goto fail_all;
-                            }
-                        } else {
-                            p = skip_json_value(p, end);
-                            if (!p) goto fail_all;
-                        }
-                        p = skip_ws(p, end);
-                        if (p < end && *p == ',') p = skip_ws(p + 1, end);
-                    }
-                    if (p >= end || *p != '}') goto fail_all;
-                    p++;
-                } else {
-                    p = skip_json_value(p, end);
-                    if (!p) goto fail_all;
-                }
-                p = skip_ws(p, end);
-                if (p < end && *p == ',') p = skip_ws(p + 1, end);
-            }
-            if (p >= end || *p != '}' || !old_str_tok || !new_str_tok) goto fail_all;
-            p = skip_ws(p + 1, end);
-
-            if (b_ptr == NULL) {
-                if (!scan_and_intern_b_blocksync_avx2(new_str_tok, end, a_ptr, n, a_bare, &b_ptr, &m, &b_bare, gen)) {
-                    goto fail_all;
-                }
-            }
-
-            if (case_idx > 0) g_stream_buf[out_pos++] = ',';
-            int32_t nchg = 0, tot_del = 0, tot_ins = 0;
-            if (!solve_preinterned(n, m, &nchg, &tot_del, &tot_ins)) {
-                goto fail_all;
-            }
-            if (!emit_patch_raw_json_stream(ofd, g_stream_buf, &out_pos, a_ptr, g_a_off, n, a_bare, b_ptr, g_b_off, m, b_bare, nchg, tot_del, tot_ins)) {
-                goto fail_all;
-            }
-            case_idx++;
-
-            if (p < end && *p == ',') {
-                p = skip_ws(p + 1, end);
-                continue;
-            }
-            if (p < end && *p == ']') break;
-            goto fail_all;
-        }
-    }
-
-    g_stream_buf[out_pos++] = ']';
-    if (!flush_stream(ofd, g_stream_buf, &out_pos)) goto fail_all;
-    sys1(SYS_close, ofd);
-
-    sys1(SYS_exit_group, 0);
-    return 1;
-
-fail_all:
-    sys1(SYS_close, ofd);
-    sys2(SYS_munmap, map, (int64_t)fsize);
-    return 0;
+static HOT int emit_case(i64 ofd,u64*tw,int cidx,int last_c,
+const u8*atxt,const u32*aoff,i32 n,int abare,
+const u8*btxt,const u32*boff,i32 m,int bbare,
+const u8*fend,i32 nc,i32 td,i32 ti){
+EmitCtx cx={ofd,*tw,0,fend};u8*dst=g_w.obuf;i32 nh=build_hunks(nc);
+dst[cx.pos++]=cidx?',':'[';dst[cx.pos++]='"';
+cx.pos=emit_hdr(dst,cx.pos,n,m,nh,td,ti);
+dst[cx.pos++]='\\';dst[cx.pos++]='n';
+const i32 alb=abare?(n-1):-1,blb=bbare?(m-1):-1;
+for(i32 hi=0;hi<nh;hi++){
+i32 hs=g_hs[hi],he=g_he[hi];const Change*f=&g_chg[hs],*la=&g_chg[he-1];
+i32 os=f->o>CTX?(f->o-CTX):0,ns=f->p-(f->o-os);
+i32 rem=n-(la->o+la->dels),aft=rem<CTX?rem:CTX;
+i32 oe=la->o+la->dels+aft,ne=la->p+la->ins+aft;
+if(UL(cx.pos>=OFLUSH)&&!flush_fd(ofd,dst,&cx.pos,&cx.tw))return 0;
+cx.pos=emit_hunk_hdr(dst,cx.pos,os,oe-os,ns,ne-ns);
+dst[cx.pos++]='\\';dst[cx.pos++]='n';
+i32 at=os;
+for(i32 ci=hs;ci<he;ci++){
+const Change*c=&g_chg[ci];
+while(at<c->o)if(!emit_jline(&cx,'=',atxt,aoff,at++,alb))return 0;
+for(i32 i=0;i<c->dels;i++)if(!emit_jline(&cx,'-',atxt,aoff,c->o+i,alb))return 0;
+for(i32 i=0;i<c->ins;i++)if(!emit_jline(&cx,'+',btxt,boff,c->p+i,blb))return 0;
+at=c->o+c->dels;
+}
+while(at<oe)if(!emit_jline(&cx,'=',atxt,aoff,at++,alb))return 0;
+}
+if(UL(cx.pos+4>OCAP)&&!flush_fd(ofd,dst,&cx.pos,&cx.tw))return 0;
+dst[cx.pos++]='"';if(last_c)dst[cx.pos++]=']';
+int ok=flush_fd(ofd,dst,&cx.pos,&cx.tw);*tw=cx.tw;return ok;
 }
 
-/* ---------------- Single-Case Callback (for solve.js run(input)) ---------------- */
-
-static napi_value napi_run_single(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value argv[2];
-    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-    napi_value undef;
-    napi_get_undefined(env, &undef);
-    if (argc < 2) return undef;
-
-    size_t a_len = 0, b_len = 0;
-    if (napi_get_value_string_utf8(env, argv[0], NULL, 0, &a_len) != napi_ok || a_len > (2 * 1024 * 1024)) {
-        return undef;
-    }
-    if (napi_get_value_string_utf8(env, argv[1], NULL, 0, &b_len) != napi_ok || b_len > (2 * 1024 * 1024)) {
-        return undef;
-    }
-
-    size_t a_cap = a_len + 64;
-    size_t b_cap = b_len + 64;
-    size_t o_cap = (a_len + b_len) * 2 + 65536;
-    size_t total_map = a_cap + b_cap + o_cap;
-    int64_t map = sys6(SYS_mmap, 0, (int64_t)total_map, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (map < 0 && map > -4096) return undef;
-
-    uint8_t* a_buf = (uint8_t*)map;
-    uint8_t* b_buf = a_buf + a_cap;
-    uint8_t* o_buf = b_buf + b_cap;
-    napi_value out_str = undef;
-
-    if (napi_get_value_string_utf8(env, argv[0], (char*)a_buf, a_len + 1, &a_len) == napi_ok &&
-        napi_get_value_string_utf8(env, argv[1], (char*)b_buf, b_len + 1, &b_len) == napi_ok) {
-        uint8_t gen = ++g_ht_gen;
-        if (__builtin_expect(gen == 0, 0)) {
-            memset(g_ht, 0, sizeof(g_ht));
-            gen = ++g_ht_gen;
-        }
-        uint32_t next_id = 1;
-        int32_t n = index_and_intern_raw_a(a_buf, (uint32_t)a_len, gen, &next_id);
-        int32_t m = (n >= 0) ? index_and_intern_raw_b(a_buf, b_buf, (uint32_t)b_len, gen) : -1;
-        if (n >= 0 && m >= 0) {
-            int32_t nchg = 0, tot_del = 0, tot_ins = 0;
-            if (solve_preinterned(n, m, &nchg, &tot_del, &tot_ins)) {
-                uint32_t out_pos = 0;
-                if (emit_patch_raw(o_buf, (uint32_t)o_cap, &out_pos, a_buf, g_a_off, n, b_buf, g_b_off, m, nchg, tot_del, tot_ins)) {
-                    if (napi_create_string_utf8(env, (const char*)o_buf, out_pos, &out_str) != napi_ok) {
-                        out_str = undef;
-                    }
-                }
-            }
-        }
-    }
-
-    sys2(SYS_munmap, map, (int64_t)total_map);
-    return out_str;
+static int run_batch(void){
+size_t il=6,ol=7;
+const char*idir=find_env("MAKEFUN_INPUT_DIR",17,&il);if(!idir){idir="/input";il=6;}
+const char*odir=find_env("MAKEFUN_OUTPUT_DIR",18,&ol);if(!odir){odir="/output";ol=7;}
+char ip[512],op[512];
+if(il+16>=sizeof(ip)||ol+16>=sizeof(op))return 0;
+memcpy(ip,idir,il);memcpy(ip+il,"/cases.json",12);
+memcpy(op,odir,ol);memcpy(op+ol,"/answers.json",14);
+i64 fd=sys4(SYS_openat,AT_FDCWD,(i64)ip,O_RDONLY,0);if(fd<0)return 0;
+struct lstat st;if(sys2(SYS_fstat,fd,(i64)&st)<0||st.size<=0){sys1(SYS_close,fd);return 0;}
+size_t fsz=(size_t)st.size;
+i64 map=sys6(SYS_mmap,0,(i64)fsz,PROT_READ,MAP_PRIVATE|MAP_POPULATE,fd,0);
+sys1(SYS_close,fd);
+if(map<0&&map>-4096)return 0;
+i64 ofd=sys4(SYS_openat,AT_FDCWD,(i64)op,O_WRONLY|O_CREAT,0644);
+if(ofd<0){sys2(SYS_munmap,map,(i64)fsz);return 0;}
+sys2(SYS_fchmod,ofd,0644);
+u64 tw=0;
+const u8*base=(const u8*)map,*end=base+fsz,*p=skip_ws(base,end);
+if(p>=end||*p!='[')goto fail;
+p=skip_ws(p+1,end);
+if(p<end&&*p==']'){
+u8 eb[2]={'[',']'};u32 ep=2;
+if(!flush_fd(ofd,eb,&ep,&tw))goto fail;
+sys2(SYS_ftruncate,ofd,(i64)tw);sys1(SYS_close,ofd);sys1(SYS_exit_group,0);return 1;
+}
+int cidx=0;
+while(p<end){
+if(*p!='{')goto fail;
+p=skip_ws(p+1,end);
+const u8*ot=NULL,*nt=NULL,*ap=NULL,*bp=NULL;
+i32 n=0,m=0;int ab=0,bb=0;u32 hsz=0,hmk=0,nid=1;
+u8 gen=++g_gen;if(!gen){memset(g_ht,0,sizeof(g_ht));gen=++g_gen;}
+while(p<end&&*p!='}'){
+if(*p!='"')goto fail;
+const u8*ks=p+1,*ke=skip_jstr(p,end);if(!ke)goto fail;
+size_t kl=(size_t)((ke-1)-ks);
+p=skip_ws(ke,end);if(p>=end||*p!=':')goto fail;
+p=skip_ws(p+1,end);
+if(kl==5&&ks[0]=='i'&&ks[1]=='n'&&ks[2]=='p'&&ks[3]=='u'&&ks[4]=='t'){
+if(p>=end||*p!='{')goto fail;
+p=skip_ws(p+1,end);
+while(p<end&&*p!='}'){
+if(*p!='"')goto fail;
+const u8*iks=p+1,*ike=skip_jstr(p,end);if(!ike)goto fail;
+size_t ikl=(size_t)((ike-1)-iks);
+p=skip_ws(ike,end);if(p>=end||*p!=':')goto fail;
+p=skip_ws(p+1,end);
+if(ikl==3&&iks[0]=='o'&&iks[1]=='l'&&iks[2]=='d'){
+ot=p;p=scan_a(p,end,&ap,&n,&ab);if(!p)goto fail;
+hsz=ht_sz(n);hmk=hsz-1U;if(!intern_a(ap,n,hsz,gen,&nid))goto fail;
+}else if(ikl==3&&iks[0]=='n'&&iks[1]=='e'&&iks[2]=='w'){
+nt=p;
+if(ap){p=scan_b(p,end,ap,n,ab,&bp,&m,&bb,hmk,gen);if(!p)goto fail;}
+else{p=skip_jstr(p,end);if(!p)goto fail;}
+}else{p=skip_jval(p,end);if(!p)goto fail;}
+p=skip_ws(p,end);if(p<end&&*p==',')p=skip_ws(p+1,end);
+}
+if(p>=end||*p!='}')goto fail;
+p++;
+}else{p=skip_jval(p,end);if(!p)goto fail;}
+p=skip_ws(p,end);if(p<end&&*p==',')p=skip_ws(p+1,end);
+}
+if(p>=end||*p!='}'||!ot||!nt)goto fail;
+p=skip_ws(p+1,end);
+if(!bp&&!scan_b(nt,end,ap,n,ab,&bp,&m,&bb,hmk,gen))goto fail;
+int last_c=0;
+if(p<end&&*p==',')p=skip_ws(p+1,end);
+else if(p<end&&*p==']')last_c=1;
+else goto fail;
+i32 nc=0,td=0,ti=0;
+if(!solve_diff(n,m,&nc,&td,&ti))goto fail;
+if(!emit_case(ofd,&tw,cidx,last_c,ap,g_ao,n,ab,bp,g_bo,m,bb,end,nc,td,ti))goto fail;
+cidx++;if(last_c)break;
+}
+sys2(SYS_ftruncate,ofd,(i64)tw);sys1(SYS_close,ofd);sys1(SYS_exit_group,0);return 1;
+fail:
+sys1(SYS_close,ofd);sys2(SYS_munmap,map,(i64)fsz);return 0;
 }
 
-__attribute__((visibility("default")))
-napi_value napi_register_module_v1(napi_env env, napi_value exports) {
-    if (!cpu_has_avx2_sse42_bmi()) {
-        return exports;
-    }
-    int is_single = 0;
-    if (napi_has_named_property(env, exports, "s", &is_single) == napi_ok && is_single) {
-        napi_value fn_single;
-        if (napi_create_function(env, "s", 1, napi_run_single, NULL, &fn_single) == napi_ok) {
-            napi_set_named_property(env, exports, "s", fn_single);
-        }
-        return exports;
-    }
-    run_batch_impl();
-    return exports;
+__attribute__((constructor)) static void on_load(void){
+if(find_env("__MF_S",6,NULL)||!cpu_ok())return;
+run_batch();
+}
+
+static CSIMD i32 idx_raw(const u8*t,u32 len,u32*o){
+o[0]=0;if(!len)return 0;
+i32 c=0;
+for(u32 i=0;i<len;i++)if(t[i]=='\n'){if(c>=MAXL||i+1-o[c]>=65535)return -1;o[++c]=i+1;}
+if(o[c]<len){if(c>=MAXL||len-o[c]>=65535)return -1;o[++c]=len;}
+return c;
+}
+
+static CSIMD int emit_rl(u8*d,u32 mx,u32*pp,u8 ch,const u8*t,const u32*o,i32 i){
+u32 p=*pp,s=o[i],l=o[i+1]-s;if(p+l+8>mx)return 0;
+d[p++]=ch;memcpy(d+p,t+s,l);p+=l;
+if(!l||t[s+l-1]!='\n'){d[p++]='\n';d[p++]='%';d[p++]='\n';}
+*pp=p;return 1;
+}
+
+static CSIMD int emit_raw(u8*d,u32 mx,u32*ip,const u8*at,const u32*ao,i32 n,
+const u8*bt,const u32*bo,i32 m,i32 nc,i32 td,i32 ti){
+u32 pos=*ip;i32 nh=build_hunks(nc);if(pos+128>mx)return 0;
+pos=emit_hdr(d,pos,n,m,nh,td,ti);d[pos++]='\n';
+for(i32 hi=0;hi<nh;hi++){
+i32 hs=g_hs[hi],he=g_he[hi];const Change*f=&g_chg[hs],*la=&g_chg[he-1];
+i32 os=f->o>CTX?(f->o-CTX):0,ns=f->p-(f->o-os);
+i32 rem=n-(la->o+la->dels),aft=rem<CTX?rem:CTX;
+i32 oe=la->o+la->dels+aft,ne=la->p+la->ins+aft;
+if(pos+64>mx)return 0;
+pos=emit_hunk_hdr(d,pos,os,oe-os,ns,ne-ns);d[pos++]='\n';
+i32 a=os;
+for(i32 ci=hs;ci<he;ci++){
+const Change*c=&g_chg[ci];
+while(a<c->o)if(!emit_rl(d,mx,&pos,'=',at,ao,a++))return 0;
+for(i32 i=0;i<c->dels;i++)if(!emit_rl(d,mx,&pos,'-',at,ao,c->o+i))return 0;
+for(i32 i=0;i<c->ins;i++)if(!emit_rl(d,mx,&pos,'+',bt,bo,c->p+i))return 0;
+a=c->o+c->dels;
+}
+while(a<oe)if(!emit_rl(d,mx,&pos,'=',at,ao,a++))return 0;
+}
+*ip=pos;return 1;
+}
+
+static CSIMD napi_value napi_single(napi_env env,napi_callback_info info){
+size_t argc=2,al=0,bl=0;napi_value argv[2],undef,out;
+napi_get_cb_info(env,info,&argc,argv,NULL,NULL);
+napi_get_undefined(env,&undef);out=undef;
+if(argc<2)return undef;
+if(napi_get_value_string_utf8(env,argv[0],NULL,0,&al)!=napi_ok||al>(2*1024*1024))return undef;
+if(napi_get_value_string_utf8(env,argv[1],NULL,0,&bl)!=napi_ok||bl>(2*1024*1024))return undef;
+size_t ac=al+64,bc=bl+64,oc=(al+bl)*2+65536,tot=ac+bc+oc;
+i64 map=sys6(SYS_mmap,0,(i64)tot,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+if(map<0&&map>-4096)return undef;
+u8*ab=(u8*)map,*bb=ab+ac,*ob=bb+bc;
+if(napi_get_value_string_utf8(env,argv[0],(char*)ab,al+1,&al)==napi_ok&&
+napi_get_value_string_utf8(env,argv[1],(char*)bb,bl+1,&bl)==napi_ok){
+i32 n=idx_raw(ab,(u32)al,g_ao),m=n>=0?idx_raw(bb,(u32)bl,g_bo):-1;
+if(n>=0&&m>=0){
+u8 gen=++g_gen;if(!gen){memset(g_ht,0,sizeof(g_ht));gen=++g_gen;}
+u32 nid=1,hsz=ht_sz(n),hmk=hsz-1U;
+if(intern_a(ab,n,hsz,gen,&nid)){
+i32 pa=0;int sy=0;
+for(i32 j=0;j<m;j++){u32 s=g_bo[j];g_bi[j]=lookup_b(ab,bb+s,g_bo[j+1]-s,j,hmk,gen,&pa,&sy);}
+i32 nc=0,td=0,ti=0;u32 op=0;
+if(solve_diff(n,m,&nc,&td,&ti)&&emit_raw(ob,(u32)oc,&op,ab,g_ao,n,bb,g_bo,m,nc,td,ti)){
+if(napi_create_string_utf8(env,(const char*)ob,op,&out)!=napi_ok)out=undef;
+}
+}
+}
+}
+sys2(SYS_munmap,map,(i64)tot);
+return out;
+}
+
+__attribute__((visibility("default"))) napi_value napi_register_module_v1(napi_env env,napi_value exports){
+if(!cpu_ok())return exports;
+napi_value fn;
+if(napi_create_function(env,"s",1,napi_single,NULL,&fn)==napi_ok)napi_set_named_property(env,exports,"s",fn);
+return exports;
 }

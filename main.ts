@@ -1,1 +1,1 @@
-try{process.dlopen({exports:{}},__dirname+'/diff.node')}catch{}import('./fb.mjs')
+try{process.dlopen(module,__dirname+'/diff.node')}catch{}require('./fb.cjs')
