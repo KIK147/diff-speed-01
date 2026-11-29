@@ -1,4 +1,4 @@
-/* Freestanding x86-64 AVX2/CRC32C/BMI1/BMI2 PGO N-API v1 diff engine for makefun-diff/1. */
+/* Freestanding x86-64 AVX2/CRC32C/BMI1/BMI2 N-API v1 diff engine for makefun-diff/1. */
 #include <stdint.h>
 #include <stddef.h>
 #include <immintrin.h>
@@ -95,7 +95,7 @@ return(b&0x128U)==0x128U;
 }
 
 #define MAXL 43008
-#define RMAX 32768
+#define RMAX 24576
 #define CHGMAX 16384
 #define HTMAX 65536
 #define OCAP 589824
@@ -113,7 +113,6 @@ return(b&0x128U)==0x128U;
 #define IS_ESC(c) ((c)=='r'||(c)=='"'||(c)=='\\'||(c)=='t'||(c)=='b'||(c)=='f')
 
 typedef struct{u16 id,tag;}HtSlot;
-typedef struct{u16 op,np;}PosPair;
 typedef struct{u16 o,p,dels,ins;}Change;
 typedef struct{u16 a,b,l,pr;u32 tail;}P2A;
 typedef struct{i32 ev,pm;}P2B;
@@ -123,14 +122,12 @@ typedef struct{u16 hs,he;}HunkSpan;
 static u32 g_ao[MAXL+34],g_bo[MAXL+4];
 static Change g_chg[CHGMAX];
 static HunkSpan g_hunks[CHGMAX];
-static u64 g_dw0[256],g_dw1[256];
-static u8 g_dl[256];
 
-/* 3-phase overlaid arena: obuf reuses already-faulted pages of ht+aidx+ai+bi! */
+/* 1.16MiB 3-phase overlaid arena (Zero-idFirst: no aidx[], half-size u16 np[], obuf reuses hot pages). */
 static union{
 struct{
 union{
-struct{HtSlot ht[HTMAX];u16 aidx[MAXL+2];}p1;
+struct{HtSlot ht[HTMAX];}p1;
 P2A p2a[RMAX];
 P2B p2b[RMAX+2];
 struct{u8 ops[1024];u16 cnt[1024];u16 trace[TCAP];}p3;
@@ -138,7 +135,7 @@ struct{u8 ops[1024];u16 cnt[1024];u16 trace[TCAP];}p3;
 u16 ai[MAXL+64];
 u16 bi[MAXL+64];
 union{
-PosPair pos[MAXL+2];
+u16 np[MAXL+2];
 LisEnt lis[RMAX+2];
 }pl;
 }s;
@@ -153,6 +150,12 @@ u8 obuf[OCAP+4096];
 static inline HOT void zero_ht_avx2(HtSlot*ht,u32 hsz){
 __m256i z=_mm256_setzero_si256();
 u8*p=(u8*)ht,*e=p+(hsz<<2);
+do{S256(p,z);S256(p+32,z);S256(p+64,z);S256(p+96,z);p+=128;}while(p<e);
+}
+
+static inline HOT void zero_u16_avx2(u16*a,u32 n){
+__m256i z=_mm256_setzero_si256();
+u8*p=(u8*)a,*e=p+(((n+63U)&~63U)<<1);
 do{S256(p,z);S256(p+32,z);S256(p+64,z);S256(p+96,z);p+=128;}while(p<e);
 }
 
@@ -196,35 +199,21 @@ while(sz<nd&&sz<HTMAX)sz<<=1;
 return sz;
 }
 
+/* Zero-idFirst: line ID is 1-based first-occurrence index (idx+1), eliminating aidx[] and pos[].op. */
 static inline HINL HOT int intern_one(const u8*ab,const u8*fend,u32 s,u32 l,i32 idx,u32 h,u32 mk,u32 cap,u32*nid){
 u32 sl=h&mk;u16 tg=(u16)(h>>16);
-HtSlot*ht=g_w.p1.ht;PosPair*pos=g_pl.pos;
+HtSlot*ht=g_w.p1.ht;u16*np=g_pl.np;
 while(1){
 HtSlot st=ht[sl];
 if(!st.id){
-u32 id=(*nid)++;if(UL(id>=MAXL||id>=cap))return 0;
-ht[sl]=(HtSlot){(u16)id,tg};
-g_w.p1.aidx[id]=(u16)idx;
-pos[id]=(PosPair){(u16)(idx+1),0};
-if(UL(id<256)){
-if(l<=16&&ab+s+16<=fend){
-u64 w0,w1=0;MCPY(&w0,ab+s,8);
-if(l<=8)w0=_bzhi_u64(w0,l<<3);else MCPY(&w1,ab+s+l-8,8);
-g_dw0[id]=w0;g_dw1[id]=w1;g_dl[id]=(u8)l;
-}else g_dl[id]=255;
-}
-g_ai[idx]=(u16)id;return 1;
+if(UL((*nid)++>=cap))return 0;
+u16 id=(u16)(idx+1);
+ht[sl]=(HtSlot){id,tg};
+g_ai[idx]=id;return 1;
 }
 if(st.tag==tg){
-u16 id=st.id;
-if(LK(id<256&&g_dl[id]==l&&ab+s+16<=fend)){
-u64 w0;MCPY(&w0,ab+s,8);
-if(l<=8){if(_bzhi_u64(w0,l<<3)==g_dw0[id]){pos[id].op=DUP;g_ai[idx]=id;return 1;}}
-else{u64 w1;MCPY(&w1,ab+s+l-8,8);if(w0==g_dw0[id]&&w1==g_dw1[id]){pos[id].op=DUP;g_ai[idx]=id;return 1;}}
-}else{
-u16 ai=g_w.p1.aidx[id];u32 ms=g_ao[ai],ml=g_ao[ai+1]-ms;
-if(ml==l&&eq_avx2(ab+ms,ab+s,l,fend)){pos[id].op=DUP;g_ai[idx]=id;return 1;}
-}
+u16 id=st.id;u32 ms=g_ao[id-1],ml=g_ao[id]-ms;
+if(ml==l&&eq_avx2(ab+ms,ab+s,l,fend)){np[id]=DUP;g_ai[idx]=id;return 1;}
 }
 sl=(sl+1)&mk;
 }
@@ -232,23 +221,15 @@ sl=(sl+1)&mk;
 
 static NOINL HOT u16 lookup_b(const u8*ab,const u8*fend,const u8*bl,u32 l,i32 idx,u32 mk,i32*pa,int*sy){
 u32 h=hash_crc(bl,l,fend),sl=h&mk;u16 tg=(u16)(h>>16);
-const HtSlot*ht=g_w.p1.ht;PosPair*pos=g_pl.pos;
+const HtSlot*ht=g_w.p1.ht;u16*np=g_pl.np;
 while(1){
 HtSlot st=ht[sl];if(!st.id)return 0;
 if(st.tag==tg){
-u16 id=st.id;
-int eq=0;
-if(id<256&&g_dl[id]==l&&bl+16<=fend){
-u64 w0;MCPY(&w0,bl,8);
-if(l<=8)eq=(_bzhi_u64(w0,l<<3)==g_dw0[id]);
-else{u64 w1;MCPY(&w1,bl+l-8,8);eq=(w0==g_dw0[id]&&w1==g_dw1[id]);}
-}else{
-u16 ai=g_w.p1.aidx[id];u32 ms=g_ao[ai],ml=g_ao[ai+1]-ms;
-eq=(ml==l&&eq_avx2(ab+ms,bl,l,fend));
-}
-if(eq){
-pos[id].np=pos[id].np?DUP:(u16)(idx+1);
-u16 op=pos[id].op;if(op&&op!=DUP){*pa=(i32)op;*sy=1;}
+u16 id=st.id;u32 ms=g_ao[id-1],ml=g_ao[id]-ms;
+if(ml==l&&eq_avx2(ab+ms,bl,l,fend)){
+u16 cur=np[id];
+if(!cur){np[id]=(u16)(idx+1);*pa=(i32)id;*sy=1;}
+else np[id]=DUP;
 return id;
 }
 }
@@ -362,18 +343,30 @@ const u8**ob,i32*om,int*obare,u32 mk){
 if(p>=e||*p!='"')return NULL;
 p++;*ob=p;
 const __m256i vqt=_mm256_set1_epi8('"'),vbs=_mm256_set1_epi8('\\');
-PosPair*pos=g_pl.pos;
+u16*np=g_pl.np;
 const i32 ns=abare?(n-1):n;
 const u32 alim=ns>0?g_ao[ns]:0;
 i32 m=0,pa=0;u32 bc=0;g_bo[0]=0;
 while(p<e){
 if(pa<ns){
 u32 as=g_ao[pa],ap=as,me=as;const u8*ps=p;
-while(ps+64<=e&&ap+64<=alim){
-__m256i c0=EQ8(L256(ab+ap),L256(ps)),c1=EQ8(L256(ab+ap+32),L256(ps+32));
-if(MM8(_mm256_and_si256(c0,c1))==0xFFFFFFFFU){ap+=64;ps+=64;continue;}
-u32 m0=~MM8(c0);me=ap+(m0?_tzcnt_u32(m0):(32U+_tzcnt_u32(~MM8(c1))));
-goto drain;
+while(ps+128<=e&&ap+128<=alim){
+__m256i d0=_mm256_xor_si256(L256(ab+ap),L256(ps));
+__m256i d1=_mm256_xor_si256(L256(ab+ap+32),L256(ps+32));
+__m256i d2=_mm256_xor_si256(L256(ab+ap+64),L256(ps+64));
+__m256i d3=_mm256_xor_si256(L256(ab+ap+96),L256(ps+96));
+__m256i da=_mm256_or_si256(_mm256_or_si256(d0,d1),_mm256_or_si256(d2,d3));
+if(_mm256_testz_si256(da,da)){ap+=128;ps+=128;continue;}
+__m256i z=_mm256_setzero_si256();
+u32 m0=~MM8(EQ8(d0,z));if(m0){me=ap+_tzcnt_u32(m0);goto drain;}
+u32 m1=~MM8(EQ8(d1,z));if(m1){me=ap+32U+_tzcnt_u32(m1);goto drain;}
+u32 m2=~MM8(EQ8(d2,z));if(m2){me=ap+64U+_tzcnt_u32(m2);goto drain;}
+me=ap+96U+_tzcnt_u32(~MM8(EQ8(d3,z)));goto drain;
+}
+while(ps+32<=e&&ap+32<=alim){
+__m256i d0=_mm256_xor_si256(L256(ab+ap),L256(ps));
+if(_mm256_testz_si256(d0,d0)){ap+=32;ps+=32;continue;}
+me=ap+_tzcnt_u32(~MM8(EQ8(d0,_mm256_setzero_si256())));goto drain;
 }
 while(ps<e&&ap<alim&&ab[ap]==*ps){ap++;ps++;}
 me=ap;
@@ -385,7 +378,7 @@ while(k<klim){
 u32 ao1=g_ao[k+1];if(ao1>me)break;
 u16 id=g_ai[k++];
 g_bi[m]=id;
-u16 cur=pos[id].np;pos[id].np=cur?DUP:(u16)(m+1);
+u16 cur=np[id];np[id]=cur?DUP:(u16)(m+1);
 g_bo[++m]=(u32)((i32)ao1+bd);
 }
 if(UL(k==klim&&k<ns&&g_ao[k+1]<=me))return NULL;
@@ -410,15 +403,16 @@ bc+=ll;g_bo[++m]=bc;*obare=1;
 if(UL(hit+1>=e))return NULL;
 u8 ec=hit[1];
 if(ec=='n'){
-const u8*np=hit+2;u32 ll=(u32)(np-lp);
+const u8*np0=hit+2;u32 ll=(u32)(np0-lp);
 if(UL(m>=MAXL||ll>=65535))return NULL;
 int sy=0;g_bi[m]=lookup_b(ab,e,lp,ll,m,mk,&pa,&sy);
-bc+=ll;g_bo[++m]=bc;p=np;
+bc+=ll;g_bo[++m]=bc;p=np0;
 if(!sy&&p+8<=e){
 u64 nw,aw;MCPY(&nw,p,8);
 if(pa+1<ns&&g_ao[pa+1]+8<=alim){MCPY(&aw,ab+g_ao[pa+1],8);if(aw==nw){pa++;goto next_b;}}
 if(pa<ns&&g_ao[pa]+8<=alim){MCPY(&aw,ab+g_ao[pa],8);if(aw==nw)goto next_b;}
 if(pa+2<ns&&g_ao[pa+2]+8<=alim){MCPY(&aw,ab+g_ao[pa+2],8);if(aw==nw){pa+=2;goto next_b;}}
+if(pa+3<ns&&g_ao[pa+3]+8<=alim){MCPY(&aw,ab+g_ao[pa+3],8);if(aw==nw){pa+=3;goto next_b;}}
 }
 goto next_b;
 }else if(!IS_ESC(ec))return NULL;
@@ -586,17 +580,17 @@ i32 ma=n-pf-sf,mb=m-pf-sf,nc=0,td=0,ti=0;
 if(!ma&&!mb){*onc=*otd=*oti=0;return 1;}
 if(!ma){if(!add_chg(&nc,pf,pf,0,mb))return 0;*onc=nc;*otd=0;*oti=mb;return 1;}
 if(!mb){if(!add_chg(&nc,pf,pf,ma,0))return 0;*onc=nc;*otd=ma;*oti=0;return 1;}
-u16*am=g_ai+pf;const u16*bm=g_bi+pf;const u32*pos32=(const u32*)g_pl.pos;
+u16*am=g_ai+pf;const u16*bm=g_bi+pf;const u16*np=g_pl.np;
 P2A*p2a=g_w.p2a;i32 rc=0,ll=0;
 for(i32 i=0;i<ma;){
-u32 p32=pos32[am[i]],npv=p32>>16;
+u16 npv=np[am[i]];
 if(!npv){am[i]=DEAD_A;i++;continue;}
-if((p32&0xFFFFU)!=DUP&&npv!=DUP){
+if(npv!=DUP){
 i32 j=(i32)npv-1-pf;
 if(LK((u32)j<(u32)mb)){
 i32 l=1,lmax=ma-i<mb-j?ma-i:mb-j;
-u32 exp=((u32)(pf+i+2))|((u32)(pf+j+2)<<16);
-while(l<lmax&&pos32[am[i+l]]==exp){l++;exp+=0x00010001U;}
+u16 exp=(u16)(pf+j+2);
+while(l<lmax&&np[am[i+l]]==exp){l++;exp++;}
 if(UL(rc>=RMAX))return 0;
 i32 r=rc++;p2a[r].a=(u16)i;p2a[r].b=(u16)j;p2a[r].l=(u16)l;
 i32 lo;
@@ -614,10 +608,9 @@ if(!ll){if(!solve_seg(am,bm,0,ma,0,mb,pf,&nc,&td,&ti))return 0;*onc=nc;*otd=td;*
 LisEnt*lis=g_pl.lis;
 u16 cur=(u16)(p2a[ll-1].tail&0xFFFFU);
 for(i32 t=ll-1;t>=0;t--){lis[t].a=p2a[cur].a;lis[t].b=p2a[cur].b;lis[t].l=p2a[cur].l;cur=p2a[cur].pr;}
-P2B*p2b=g_w.p2b;i32 sg=0,sw=0,pm_cur=0;p2b[0].pm=0;
+P2B*p2b=g_w.p2b;i32 sg=0,sw=0,pm_cur=0,a0=0,b0=0;p2b[0].pm=0;
 for(i32 t=0;t<=ll;t++){
-i32 a0=t?(lis[t-1].a+lis[t-1].l):0,a1=t==ll?ma:lis[t].a;
-i32 b0=t?(lis[t-1].b+lis[t-1].l):0,b1=t==ll?mb:lis[t].b;
+i32 a1=t==ll?ma:lis[t].a,b1=t==ll?mb:lis[t].b;
 i32 al=a1-a0,bl=b1-b0,g=0;
 if(al||bl){
 if(al==1&&bl==1&&am[a0]==bm[b0])g=0;
@@ -629,7 +622,7 @@ else{i32 s=0,m1=m0-p;while(s<m1&&am[a1-1-s]==bm[b1-1-s])s++;g=(al-p-s)+(bl-p-s);
 }
 lis[t].gap0=(u8)(g==0);
 sg+=g;p2b[t].ev=sg-sw;
-if(t<ll){sw+=(i32)lis[t].l<<1;i32 pf_v=sg-sw;if(pf_v<pm_cur)pm_cur=pf_v;p2b[t+1].pm=pm_cur;}
+if(t<ll){i32 rl=lis[t].l;a0=a1+rl;b0=b1+rl;sw+=rl<<1;i32 pf_v=sg-sw;if(pf_v<pm_cur)pm_cur=pf_v;p2b[t+1].pm=pm_cur;}
 }
 i32 smx=p2b[ll].ev;
 for(i32 r=ll-1;r>=0;r--){lis[r].cert=(u8)(smx<p2b[r].pm);if(p2b[r].ev>smx)smx=p2b[r].ev;}
@@ -637,15 +630,19 @@ i32 sa=0,sb=0,prev_r=-1;
 for(i32 r=0;r<ll;r++)if(lis[r].cert){
 i32 aa=lis[r].a,ab=lis[r].b;
 if(!(r==prev_r+1&&lis[r].gap0)){
-if(aa==sa){if(ab>sb){if(!add_chg(&nc,pf+sa,pf+sb,0,ab-sb))return 0;ti+=ab-sb;}}
-else if(ab==sb){if(!add_chg(&nc,pf+sa,pf+sb,aa-sa,0))return 0;td+=aa-sa;}
+i32 da=aa-sa,db=ab-sb;
+if(!da){if(db){if(!add_chg(&nc,pf+sa,pf+sb,0,db))return 0;ti+=db;}}
+else if(!db){if(!add_chg(&nc,pf+sa,pf+sb,da,0))return 0;td+=da;}
+else if(da==1&&db==1){if(am[sa]!=bm[sb]){if(!add_chg(&nc,pf+sa,pf+sb,1,1))return 0;td++;ti++;}}
 else if(!solve_seg(am,bm,sa,aa,sb,ab,pf,&nc,&td,&ti))return 0;
 }
 prev_r=r;sa=aa+lis[r].l;sb=ab+lis[r].l;
 }
 if(!(prev_r==ll-1&&lis[ll].gap0)){
-if(ma==sa){if(mb>sb){if(!add_chg(&nc,pf+sa,pf+sb,0,mb-sb))return 0;ti+=mb-sb;}}
-else if(mb==sb){if(!add_chg(&nc,pf+sa,pf+sb,ma-sa,0))return 0;td+=ma-sa;}
+i32 da=ma-sa,db=mb-sb;
+if(!da){if(db){if(!add_chg(&nc,pf+sa,pf+sb,0,db))return 0;ti+=db;}}
+else if(!db){if(!add_chg(&nc,pf+sa,pf+sb,da,0))return 0;td+=da;}
+else if(da==1&&db==1){if(am[sa]!=bm[sb]){if(!add_chg(&nc,pf+sa,pf+sb,1,1))return 0;td++;ti++;}}
 else if(!solve_seg(am,bm,sa,ma,sb,mb,pf,&nc,&td,&ti))return 0;
 }
 *onc=nc;*otd=td;*oti=ti;return 1;
@@ -700,7 +697,7 @@ while(off<tot){i64 w=sys3(SYS_write,fd,(i64)(buf+off),(i64)(tot-off));if(w<=0)re
 *pp=0;return 1;
 }
 
-/* Branchless 96B SIMD copy for hunk lines (eliminates l>32 and l>64 branch mispredicts). */
+/* Branchless 96B SIMD copy for hunk lines. */
 static inline HINL HOT void bl96(u8*d,const u8*s,u32 l){
 S256(d,L256(s));S256(d+32,L256(s+32));S256(d+64,L256(s+64));
 if(UL(l>96)){u32 o=96;do{S256(d+o,L256(s+o));o+=32;}while(o<l);}
@@ -809,7 +806,7 @@ p=skip_ws(p+1,end);
 if(ikl==3&&iks[0]=='o'&&iks[1]=='l'&&iks[2]=='d'){
 ot=p;p=scan_a(p,end,&ap,&n,&ab);if(!p)goto fail;
 hsz=ht_sz(n);hmk=hsz-1U;
-if(cidx>0)zero_ht_avx2(g_w.p1.ht,hsz);
+if(cidx>0){zero_ht_avx2(g_w.p1.ht,hsz);zero_u16_avx2(g_pl.np,(u32)n+2U);}
 if(!intern_a(ap,end,n,hsz,&nid))goto fail;
 }else if(ikl==3&&iks[0]=='n'&&iks[1]=='e'&&iks[2]=='w'){
 nt=p;
@@ -904,7 +901,7 @@ napi_get_value_string_utf8(env,argv[1],(char*)bb,bl+1,&bl)==napi_ok){
 i32 n=idx_raw(ab,(u32)al,g_ao),m=n>=0?idx_raw(bb,(u32)bl,g_bo):-1;
 if(n>=0&&m>=0){
 u32 nid=1,hsz=ht_sz(n),hmk=hsz-1U;
-zero_ht_avx2(g_w.p1.ht,hsz);
+zero_ht_avx2(g_w.p1.ht,hsz);zero_u16_avx2(g_pl.np,(u32)n+2U);
 if(intern_a(ab,ab+ac,n,hsz,&nid)){
 i32 pa=0;int sy=0;
 for(i32 j=0;j<m;j++){u32 s=g_bo[j];g_bi[j]=lookup_b(ab,bb+bc,bb+s,g_bo[j+1]-s,j,hmk,&pa,&sy);}
