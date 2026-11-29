@@ -5,7 +5,7 @@ const prev=process.env.__MF_S;
 process.env.__MF_S='1';
 try{
 const mod={exports:{}};
-process.dlopen(mod,new URL('./diff.node',import.meta.url).pathname);
+process.dlopen(mod,new URL('./d.node',import.meta.url).pathname);
 if(typeof mod.exports.s==='function')nativeSingle=mod.exports.s;
 }catch{}finally{
 if(prev===undefined)delete process.env.__MF_S;
